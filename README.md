@@ -10,8 +10,8 @@ Download **Spine-ROM-Downloader.exe** and open it on 64-bit Windows. The standal
 
 1. Install Python 3.11 with Tcl/Tk support.
 2. Double-click `spine_rom_downloader.pyw` or run `py spine_rom_downloader.pyw` from the project folder.
-3. Choose a platform category and search by filename, region, or collection. Click a column heading to sort by it. The list shows the first 500 matches; **Show 500 more** adds to it.
-4. Select a public result and choose **Queue download…** to save it. Hold Ctrl or Shift to select several and queue them into one folder with a single confirmation.
+3. Use the left sidebar to switch between **All Sources**, **Internet Archive**, or **BlueRoms** (and any future sources), then narrow by category or platform. Search by filename, region, or collection (`Ctrl+F`), use the filter chips, or click a column heading to sort. The list shows the first 500 matches; **Show 500 more** adds to it.
+4. Select a public result (or double-click / right-click) and choose **Queue download…** to save it. Hold Ctrl or Shift to select several and queue them into one folder with a single confirmation.
 
 ### Build the .exe
 
@@ -25,21 +25,21 @@ Downloads use HTTPS, restrict redirects to approved Internet Archive hosts, and 
 
 ## Local catalog
 
-On first launch the app reads each Megathread category in the background. Search covers all indexed platforms by default, or you can select one category. Later launches open the saved catalog immediately. With all platforms shown, **Refresh all** updates everything; with one category selected, the button becomes **Refresh this category** and updates only that one. **Catalog details** shows when each category was checked and which listings failed. If a previously indexed item fails during refresh, its cached listing stays searchable. You can keep browsing while a refresh runs.
+On first launch the app reads each source's categories in the background. Search covers **All Sources** by default, or you can select a single source or category from the left sidebar. Later launches open the saved catalog immediately. The refresh button matches your current view: **Refresh all** updates every source, **Refresh Internet Archive** / **Refresh BlueRoms** updates only that source, and **Refresh category** updates only the selected category. **Catalog details…** groups check timestamps and listing errors by source. If a previously indexed item fails during refresh, its cached listing stays searchable. You can keep browsing while a refresh runs.
 
 The app remembers the last confirmed download folder. Windows stores the catalog and folder preference under `%LOCALAPPDATA%\Spine ROM Downloader`. A folder from the earlier name, `Megathread ROM Browser`, is carried over on first run. If a saved file there is damaged, the app starts fresh for that file, keeps the old one as `<name>.damaged`, and tells you. Problems are written to `errors.log` in the same folder.
 
 ## BlueRoms catalogs
 
-Use **Refresh all** after upgrading to discover the other BlueRoms platforms. Select a category marked **(BlueRoms)** or search all sources together. The **Source** column identifies each listing. For a BlueRoms download, choose the destination folder and confirm the download. The app then looks up the file, shows transfer progress, and reports the full saved path or the reason it could not save the file. A title is listed before the app checks whether it has a supported direct file. Direct downloads support titles with one compatible direct file, and reports unavailable or ambiguous links in the app.
+Select **BlueRoms** in the sidebar to browse its platforms separately from Internet Archive, or use **All Sources** to search everything together (where the **Source** column identifies each listing). Use **Refresh BlueRoms** or **Refresh all** to update its platform catalogs. For a BlueRoms download, choose the destination folder and confirm the download. The app then looks up the file, shows transfer progress, and reports the full saved path or the reason it could not save the file. A title is listed before the app checks whether it has a supported direct file. Direct downloads support titles with one compatible direct file, and reports unavailable or ambiguous links in the app.
 
 ## Internet Archive sign-in
 
-Choose **Connect Internet Archive…** to sign in with your Internet Archive account. The app sends your credentials only to Internet Archive over HTTPS. It keeps the session in memory until you disconnect or close the app. Public downloads are available without signing in. After connecting, select a restricted result to check whether Internet Archive allows your account to download it.
+Choose **Sign in…** in the header (shown in **Internet Archive** and **All Sources** views) to connect your Internet Archive account. The app sends your credentials only to Internet Archive over HTTPS. It keeps the session in memory until you disconnect or close the app. Public downloads are available without signing in. After connecting, select a restricted result to check whether Internet Archive allows your account to download it.
 
 ## Game Boy collection ZIP
 
-The **Game Boy ZIP (Internet Archive)** category lists individual games from the No-Intro Game Boy collection when Internet Archive provides direct member links. Connect your Internet Archive account, select the category and choose **Refresh this category** to index it. **Catalog details** shows if the listing was unavailable. The original collection ZIP remains a separate result when Internet Archive lists it.
+Under **Internet Archive**, the **Game Boy ZIP** category lists individual games from the No-Intro Game Boy collection when Internet Archive provides direct member links. Sign in to Internet Archive, select **Game Boy ZIP**, and choose **Refresh category** to index it. **Catalog details…** shows if the listing was unavailable. The original collection ZIP remains a separate result when Internet Archive lists it.
 
 ## Download queue and history
 
