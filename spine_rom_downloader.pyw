@@ -1,6 +1,8 @@
 """Spine ROM Downloader: browse and download ROM collections across pluggable sources."""
+import csv
 import ctypes
 import hashlib
+import io
 import json
 import os
 import re
@@ -10,24 +12,28 @@ import threading
 import tkinter as tk
 import traceback
 import webbrowser
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from html.parser import HTMLParser
 from http.client import HTTPException
+from http.cookiejar import CookieJar
 from http.cookies import CookieError, SimpleCookie
 from itertools import chain
 from operator import itemgetter
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
-from time import monotonic
+from time import monotonic, sleep
 from tkinter import filedialog, messagebox, ttk
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 APP_NAME = "Spine ROM Downloader"
+APP_VERSION = "0.3"
+USER_AGENT = f"Spine-ROM-Downloader/{APP_VERSION} (+https://github.com/paperwolf2350-lab/Spine-Rom-Downloader)"
 ALL_SOURCES = "__all__"
 ALL_CATEGORIES = "__all__"
 ALL_PLATFORMS = "All indexed platforms"
@@ -48,6 +54,60 @@ BLUE_PLATFORMS = {
     "PlayStation Portable", "PlayStation Vita", "Saturn", "Super Nintendo",
     "Xbox", "Xbox 360",
 }
+
+NPS = "https://nopaystation.com"
+NPS_SUFFIX = " (NoPayStation)"
+NPS_FEEDS = (
+    ("PS3 Games", "PS3_GAMES.tsv", "ps3"),
+    ("PS3 DLC", "PS3_DLCS.tsv", "ps3"),
+    ("PS Vita Games", "PSV_GAMES.tsv", "psvita"),
+    ("PS Vita DLC", "PSV_DLCS.tsv", "psvita"),
+    ("PSP Games", "PSP_GAMES.tsv", "psp"),
+    ("PSP DLC", "PSP_DLCS.tsv", "psp"),
+    ("PSX Games", "PSX_GAMES.tsv", "psx"),
+)
+NPS_CONSOLES = {name: console for name, _, console in NPS_FEEDS}
+
+MINERVA = "https://minerva-archive.org"
+MINERVA_SUFFIX = " (Minerva)"
+MINERVA_FEEDS = (
+    ("NES", "No-Intro/Nintendo - Nintendo Entertainment System (Headered)", "nes"),
+    ("Super Nintendo", "No-Intro/Nintendo - Super Nintendo Entertainment System", "snes"),
+    ("Nintendo 64", "No-Intro/Nintendo - Nintendo 64 (BigEndian)", "n64"),
+    ("Game Boy", "No-Intro/Nintendo - Game Boy", "gb"),
+    ("Game Boy Color", "No-Intro/Nintendo - Game Boy Color", "gbc"),
+    ("Game Boy Advance", "No-Intro/Nintendo - Game Boy Advance", "gba"),
+    ("Nintendo DS", "No-Intro/Nintendo - Nintendo DS (Decrypted)", "nds"),
+    ("Nintendo 3DS", "No-Intro/Nintendo - Nintendo 3DS (Decrypted)", "n3ds"),
+    ("GameCube", "Redump/Nintendo - GameCube - NKit RVZ [zstd-19-128k]", "gc"),
+    ("Wii", "Redump/Nintendo - Wii - NKit RVZ [zstd-19-128k]", "wii"),
+    ("Wii U", "Redump/Nintendo - Wii U - WUX", "wiiu"),
+    ("PlayStation", "Redump/Sony - PlayStation", "psx"),
+    ("PlayStation 2", "Redump/Sony - PlayStation 2", "ps2"),
+    ("PlayStation 3", "Redump/Sony - PlayStation 3", "ps3"),
+    ("PlayStation Portable", "Redump/Sony - PlayStation Portable", "psp"),
+    ("Dreamcast", "Redump/Sega - Dreamcast", "dreamcast"),
+    ("Saturn", "Redump/Sega - Saturn", "saturn"),
+    ("Sega CD", "Redump/Sega - Mega CD & Sega CD", "segacd"),
+    ("Mega Drive - Genesis", "No-Intro/Sega - Mega Drive - Genesis", "megadrive"),
+    ("Master System", "No-Intro/Sega - Master System - Mark III", "mastersystem"),
+    ("Game Gear", "No-Intro/Sega - Game Gear", "gamegear"),
+    ("Sega 32X", "No-Intro/Sega - 32X", "sega32x"),
+    ("Xbox", "Redump/Microsoft - Xbox", "xbox"),
+    ("Xbox 360", "Redump/Microsoft - Xbox 360", "xbox360"),
+    ("PC Engine", "No-Intro/NEC - PC Engine - TurboGrafx-16", "pcengine"),
+    ("Atari 2600", "No-Intro/Atari - Atari 2600", "atari2600"),
+)
+MINERVA_CONSOLES = {name: console for name, _, console in MINERVA_FEEDS}
+MINERVA_TRACKERS = (
+    "&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+    "&tr=udp%3A%2F%2Ftracker.openbittorrent.com%3A6969%2Fannounce"
+    "&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce"
+    "&tr=udp%3A%2F%2Fexodus.desync.com%3A6969%2Fannounce"
+    "&tr=udp%3A%2F%2Fopen.demonii.com%3A1337%2Fannounce"
+    "&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce"
+    "&tr=https%3A%2F%2Ftracker.nanoha.org%3A443%2Fannounce"
+)
 
 EXTENSIONS = set(
     ".zip .7z .rar .iso .chd .rvz .wbfs .wua .cia .3ds .nds .gba .gbc .gb "
@@ -75,6 +135,44 @@ STATE_PATH = state_folder()
 # Data models
 # ---------------------------------------------------------------------------
 
+CHECKSUM_LENGTHS = {"sha256": 64, "sha1": 40, "md5": 32, "crc32": 8}
+CHECKSUM_LABELS = {"sha256": "SHA-256", "sha1": "SHA-1", "md5": "MD5", "crc32": "CRC32"}
+
+
+class HashVerifier:
+    """Streaming integrity verifier supporting SHA-256, SHA-1, MD5, and CRC32."""
+
+    def __init__(self, algo=""):
+        self.algo = algo.lower() if algo else ""
+        self._hasher = None
+        self._crc = 0
+        self.reset()
+
+    def reset(self):
+        if self.algo in {"sha256", "sha1", "md5"}:
+            self._hasher = hashlib.new(self.algo)
+            self._crc = 0
+        elif self.algo == "crc32":
+            self._hasher = None
+            self._crc = 0
+        else:
+            self._hasher = None
+            self._crc = 0
+
+    def update(self, chunk):
+        if self._hasher is not None:
+            self._hasher.update(chunk)
+        elif self.algo == "crc32":
+            self._crc = zlib.crc32(chunk, self._crc)
+
+    def hexdigest(self):
+        if self._hasher is not None:
+            return self._hasher.hexdigest()
+        if self.algo == "crc32":
+            return f"{self._crc & 0xffffffff:08x}"
+        return ""
+
+
 @dataclass(frozen=True)
 class Rom:
     name: str
@@ -85,6 +183,25 @@ class Rom:
     locked: bool
     source: str = "Internet Archive"
     archive_member: bool = False
+    checksum_algo: str = ""
+    checksum: str = ""
+    content_id: str = ""
+    rap_hex: str = ""
+    zrif: str = ""
+    magnet: str = ""
+    torrent_index: int = -1
+
+
+def rom_checksum(rom):
+    """Return (algo, hex_digest) for a Rom, supporting legacy sha1 and generalized hashes."""
+    algo = (rom.checksum_algo or "").lower()
+    digest = (rom.checksum or "").lower()
+    expected_len = CHECKSUM_LENGTHS.get(algo)
+    if expected_len and len(digest) == expected_len and re.fullmatch(r"[0-9a-f]+", digest):
+        return algo, digest
+    if rom.sha1 and re.fullmatch(r"[0-9a-fA-F]{40}", rom.sha1):
+        return "sha1", rom.sha1.lower()
+    return "", ""
 
 
 def rom_from(entry):
@@ -95,10 +212,15 @@ def rom_from(entry):
         rom = Rom(**{key: entry[key] for key in Rom.__dataclass_fields__ if key in entry})
     except TypeError:
         return None
-    texts = (rom.name, rom.collection, rom.url, rom.sha1, rom.source)
+    texts = (
+        rom.name, rom.collection, rom.url, rom.sha1, rom.source,
+        rom.checksum_algo, rom.checksum, rom.content_id, rom.rap_hex, rom.zrif, rom.magnet,
+    )
     if not all(isinstance(text, str) for text in texts) or not rom.name or not rom.url:
         return None
     if not isinstance(rom.size, int) or isinstance(rom.size, bool):
+        return None
+    if not isinstance(rom.torrent_index, int) or isinstance(rom.torrent_index, bool):
         return None
     return rom
 
@@ -219,13 +341,21 @@ class SourceProvider:
     category_heading = "CATEGORIES"
     accent = "#A7A9B3"
     supports_auth = False
+    supports_companion_keys = False
+    supports_torrent = False
     defers_filename = False
     default_access = "Public"
     open_label = "Open source page"
     download_service = ""
 
+    def allowed_schemes(self, service):
+        return ("https",)
+
     def trusted_host(self, host, service):
         return False
+
+    def write_companion_keys(self, rom, saved_path):
+        return ""
 
     def matches_legacy_label(self, label):
         return False
@@ -427,9 +557,176 @@ class BlueRomsSource(SourceProvider):
         return self._scan_platforms(label, previous, post, store)[1]
 
 
+class NoPayStationSource(SourceProvider):
+    id = "nopaystation"
+    name = "NoPayStation"
+    subtitle = "PS3, PS Vita, PSP & PSX packages from Sony CDN with SHA-256 & keys"
+    category_heading = "NOPAYSTATION CATALOGS"
+    accent = "#2DD4BF"
+    supports_auth = False
+    supports_companion_keys = True
+    defers_filename = False
+    default_access = "Public"
+    open_label = "Open on NoPayStation"
+    download_service = "nps-file"
+
+    def allowed_schemes(self, service):
+        # Legacy PlayStation CDN package URLs use plain HTTP; TSV metadata stays strictly HTTPS.
+        if service == "nps-file":
+            return ("http", "https")
+        return ("https",)
+
+    def trusted_host(self, host, service):
+        if service == "nps":
+            return host == "nopaystation.com"
+        if service == "nps-file":
+            return bool(re.fullmatch(r"(?:[a-z0-9-]+\.)+dl\.playstation\.net", host))
+        return False
+
+    def matches_legacy_label(self, label):
+        return label.endswith(NPS_SUFFIX)
+
+    def category_display_name(self, label):
+        if label.endswith(NPS_SUFFIX):
+            return label[:-len(NPS_SUFFIX)]
+        return label
+
+    def item_page_url(self, rom):
+        match = re.search(r"\[([A-Z0-9_-]{6,20})\]", rom.name)
+        query = match[1] if match else (rom.content_id or rom.name)
+        return f"{NPS}/search?query={quote(query)}"
+
+    def detect_console(self, rom):
+        return NPS_CONSOLES.get(rom.collection)
+
+    def write_companion_keys(self, rom, saved_path):
+        """Write companion .rap (PS3/PSP) or .zrif.txt (PS Vita) beside the saved .pkg."""
+        cid = rom.content_id.strip()
+        if not cid or not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", cid):
+            return ""
+        folder = Path(saved_path).parent
+        if rom.rap_hex and re.fullmatch(r"[0-9a-fA-F]{32}", rom.rap_hex):
+            rap_path = folder / f"{cid}.rap"
+            if rap_path.exists():
+                return f"{rap_path.name} already exists"
+            try:
+                rap_path.write_bytes(bytes.fromhex(rom.rap_hex))
+                return f"+ {rap_path.name} saved"
+            except OSError as exc:
+                return f"could not save {rap_path.name} ({exc})"
+        if rom.zrif:
+            zrif_path = folder / f"{cid}.zrif.txt"
+            if zrif_path.exists():
+                return f"{zrif_path.name} already exists"
+            try:
+                zrif_path.write_text(rom.zrif + "\n", encoding="utf-8")
+                return f"+ {zrif_path.name} saved"
+            except OSError as exc:
+                return f"could not save {zrif_path.name} ({exc})"
+        return ""
+
+    def _scan_feeds(self, only, previous, post, store):
+        feeds = [(name, tsv) for name, tsv, _ in NPS_FEEDS]
+        listed = {name + NPS_SUFFIX for name, _ in feeds}
+        if only:
+            feeds = [(name, tsv) for name, tsv in feeds if name + NPS_SUFFIX == only]
+            if not feeds:
+                raise ValueError("NoPayStation no longer lists this catalog.")
+        failures = 0
+        for number, (name, tsv) in enumerate(feeds, 1):
+            label = name + NPS_SUFFIX
+            post(f"NoPayStation {number}/{len(feeds)} · Reading {name}…")
+            try:
+                items = nps_catalog(name, tsv)
+                entry = {"items": items, "errors": [], "read": 1, "total": 1}
+            except (OSError, ValueError) as exc:
+                entry = previous.get(label, {}).copy()
+                entry.update(errors=[str(exc)], read=0, total=1)
+            failures += store(label, entry, self.name)
+        return listed, failures
+
+    def refresh_all(self, previous, auth_cookie, post, store):
+        try:
+            listed, failures = self._scan_feeds(None, previous, post, store)
+            return listed, failures, ""
+        except (OSError, ValueError) as exc:
+            return None, 0, f"NoPayStation refresh failed: {exc}"
+
+    def refresh_category(self, label, previous, auth_cookie, post, store):
+        return self._scan_feeds(label, previous, post, store)[1]
+
+
+class MinervaSource(SourceProvider):
+    id = "minerva"
+    name = "Minerva Archive"
+    subtitle = "Myrient preservation archive via selective qBittorrent downloads"
+    category_heading = "MINERVA CONSOLES"
+    accent = "#A78BFA"
+    supports_auth = False
+    supports_companion_keys = False
+    supports_torrent = True
+    defers_filename = True
+    default_access = "Torrent"
+    open_label = "Open on Minerva"
+    download_service = "minerva"
+
+    def trusted_host(self, host, service):
+        if service == "minerva":
+            return host == "minerva-archive.org"
+        return False
+
+    def matches_legacy_label(self, label):
+        return label.endswith(MINERVA_SUFFIX)
+
+    def category_display_name(self, label):
+        if label.endswith(MINERVA_SUFFIX):
+            return label[:-len(MINERVA_SUFFIX)]
+        return label
+
+    def item_page_url(self, rom):
+        if trusted(rom.url, "minerva"):
+            return rom.url
+        return None
+
+    def detect_console(self, rom):
+        return MINERVA_CONSOLES.get(rom.collection)
+
+    def _scan_feeds(self, only, previous, post, store):
+        feeds = [(name, path) for name, path, _ in MINERVA_FEEDS]
+        listed = {name + MINERVA_SUFFIX for name, _ in feeds}
+        if only:
+            feeds = [(name, path) for name, path in feeds if name + MINERVA_SUFFIX == only]
+            if not feeds:
+                raise ValueError("Minerva Archive no longer lists this console.")
+        failures = 0
+        for number, (name, rel_path) in enumerate(feeds, 1):
+            label = name + MINERVA_SUFFIX
+            post(f"Minerva Archive {number}/{len(feeds)} · Reading {name}…")
+            try:
+                items = minerva_catalog(name, rel_path)
+                entry = {"items": items, "errors": [], "read": 1, "total": 1}
+            except (OSError, ValueError) as exc:
+                entry = previous.get(label, {}).copy()
+                entry.update(errors=[str(exc)], read=0, total=1)
+            failures += store(label, entry, self.name)
+        return listed, failures
+
+    def refresh_all(self, previous, auth_cookie, post, store):
+        try:
+            listed, failures = self._scan_feeds(None, previous, post, store)
+            return listed, failures, ""
+        except (OSError, ValueError) as exc:
+            return None, 0, f"Minerva Archive refresh failed: {exc}"
+
+    def refresh_category(self, label, previous, auth_cookie, post, store):
+        return self._scan_feeds(label, previous, post, store)[1]
+
+
 INTERNET_ARCHIVE = InternetArchiveSource()
 BLUEROMS = BlueRomsSource()
-SOURCES = (INTERNET_ARCHIVE, BLUEROMS)
+NOPAYSTATION = NoPayStationSource()
+MINERVA_ARCHIVE = MinervaSource()
+SOURCES = (INTERNET_ARCHIVE, BLUEROMS, NOPAYSTATION, MINERVA_ARCHIVE)
 SOURCES_BY_ID = {provider.id: provider for provider in SOURCES}
 SOURCES_BY_NAME = {provider.name: provider for provider in SOURCES}
 
@@ -472,15 +769,51 @@ def library_destination(root, rom):
 
 
 # ---------------------------------------------------------------------------
-# Networking, Parsing & Transfers
+# Networking, Host Pacing, Parsing & Transfers
 # ---------------------------------------------------------------------------
+
+SERVICE_PACE = {
+    "guide": 0.15,
+    "archive": 0.15,
+    "blue": 0.25,
+    "blue-file": 0.15,
+    "nps": 0.20,
+    "nps-file": 0.15,
+    "minerva": 0.25,
+}
+
+
+class HostPacer:
+    """Thread-safe per-hostname request spacer to avoid hammering preservation mirrors."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._next_allowed = {}
+
+    def wait(self, host, interval):
+        if not host or interval <= 0:
+            return
+        with self._lock:
+            now = monotonic()
+            target = self._next_allowed.get(host, 0.0)
+            delay = max(0.0, target - now)
+            self._next_allowed[host] = max(now, target) + interval
+        if delay > 0:
+            sleep(delay)
+
+
+HOST_PACER = HostPacer()
+
 
 def trusted(url, service):
     parsed = urlsplit(url)
-    host = parsed.hostname or ""
-    if parsed.scheme != "https" or parsed.netloc.lower() != host:
+    host = (parsed.hostname or "").lower()
+    if not host or parsed.netloc.lower() != host:
         return False
-    return any(provider.trusted_host(host, service) for provider in SOURCES)
+    return any(
+        parsed.scheme in provider.allowed_schemes(service) and provider.trusted_host(host, service)
+        for provider in SOURCES
+    )
 
 
 class Redirects(HTTPRedirectHandler):
@@ -500,9 +833,11 @@ class Redirects(HTTPRedirectHandler):
 def request(url, service, archive_cookie="", start=0):
     if not trusted(url, service):
         raise ValueError("URL is outside the approved hosts.")
+    host = (urlsplit(url).hostname or "").lower()
+    HOST_PACER.wait(host, SERVICE_PACE.get(service, 0.0))
     cookie = archive_cookie if service == "archive" else ""
     opener = build_opener(Redirects(service, cookie))
-    req = Request(url, headers={"User-Agent": "Spine ROM Downloader/0.2"})
+    req = Request(url, headers={"User-Agent": USER_AGENT})
     if start:
         req.add_header("Range", f"bytes={start}-")
     if cookie:
@@ -761,6 +1096,401 @@ def resolve_blue(rom):
     return replace(rom, name=name, url=url)
 
 
+def parse_nps_tsv(collection, text):
+    """Parse a NoPayStation TSV text into a dict of {pkg_url: rom_dict}."""
+    games = {}
+    reader = csv.DictReader(io.StringIO(text), delimiter="\t")
+    for row in reader:
+        pkg_url = (row.get("PKG direct link") or "").strip()
+        if not pkg_url or not trusted(pkg_url, "nps-file"):
+            continue
+        title = " ".join((row.get("Name") or "").split())
+        if not title:
+            continue
+        region = (row.get("Region") or "").strip()
+        title_id = (row.get("Title ID") or "").strip()
+        parts = [title]
+        if region and f"({region})" not in title:
+            parts.append(f"({region})")
+        if title_id and title_id not in title:
+            parts.append(f"[{title_id}]")
+        filename = " ".join(parts) + ".pkg"
+
+        size_str = (row.get("File Size") or "").strip()
+        size = int(size_str) if size_str.isdecimal() else 0
+
+        sha256_raw = (row.get("SHA256") or "").strip().lower()
+        has_sha256 = bool(re.fullmatch(r"[0-9a-f]{64}", sha256_raw))
+
+        content_id = (row.get("Content ID") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", content_id):
+            content_id = ""
+
+        rap_raw = (row.get("RAP") or "").strip()
+        rap_hex = rap_raw.upper() if re.fullmatch(r"[0-9a-fA-F]{32}", rap_raw) else ""
+
+        zrif_raw = (row.get("zRIF") or "").strip()
+        zrif = (
+            zrif_raw if zrif_raw and zrif_raw.upper() not in {"MISSING", "NOT REQUIRED", "N/A"}
+            and not any(ch.isspace() for ch in zrif_raw)
+            else ""
+        )
+
+        games.setdefault(pkg_url, asdict(Rom(
+            name=filename,
+            collection=collection,
+            url=pkg_url,
+            size=size,
+            sha1="",
+            locked=False,
+            source=NOPAYSTATION.name,
+            checksum_algo="sha256" if has_sha256 else "",
+            checksum=sha256_raw if has_sha256 else "",
+            content_id=content_id,
+            rap_hex=rap_hex,
+            zrif=zrif,
+        )))
+    return games
+
+
+def nps_catalog(collection, tsv_name):
+    text = read(f"{NPS}/tsv/{tsv_name}", "nps").decode("utf-8", errors="replace")
+    games = parse_nps_tsv(collection, text)
+    if not games:
+        raise ValueError(f"NoPayStation returned no downloadable entries for {collection}.")
+    return {tsv_name: games}
+
+
+def parse_human_size(text):
+    """Parse human-readable size strings like '8.01 MB' or '1.42 GiB' into bytes."""
+    match = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(B|KB|KIB|MB|MIB|GB|GIB|TB|TIB)\s*$", text or "", re.I)
+    if not match:
+        return 0
+    value = float(match[1])
+    unit = match[2].upper()
+    scale = {
+        "B": 1,
+        "KB": 1000, "KIB": 1024,
+        "MB": 1000 ** 2, "MIB": 1024 ** 2,
+        "GB": 1000 ** 3, "GIB": 1024 ** 3,
+        "TB": 1000 ** 4, "TIB": 1024 ** 4,
+    }[unit]
+    return int(value * scale)
+
+
+class MinervaFolderParser(HTMLParser):
+    """Extract ROM entries (title, /rom?id, size, magnet, file index) from Minerva /browse HTML."""
+
+    def __init__(self, html):
+        super().__init__()
+        self.entries = []
+        self._in_entry = False
+        self._entry_depth = 0
+        self._current = None
+        self._capture = None
+        self._buf = []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if tag == "div":
+            classes = (attr_map.get("class") or "").split()
+            if not self._in_entry and "entry" in classes:
+                self._in_entry = True
+                self._entry_depth = 1
+                self._current = {"name": "", "href": "", "size": "", "magnet": "", "index": -1}
+                return
+            if self._in_entry:
+                self._entry_depth += 1
+        if not self._in_entry:
+            return
+        if tag == "a":
+            href = attr_map.get("href") or ""
+            onclick = attr_map.get("onclick") or ""
+            if href.startswith("/rom?id="):
+                self._current["href"] = href
+                self._capture = "name"
+                self._buf = []
+            elif "magnet:?xt=urn:btih:" in onclick:
+                m = re.search(r"(magnet:\?xt=urn:btih:[0-9a-fA-F]{40}[^'\"\\)]*)", onclick)
+                if m:
+                    self._current["magnet"] = m[1]
+                data_m = attr_map.get("data-m") or ""
+                if data_m.isdecimal():
+                    self._current["index"] = int(data_m)
+        elif tag == "span" and not self._current["size"]:
+            self._capture = "size"
+            self._buf = []
+
+    def handle_data(self, data):
+        if self._capture:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag):
+        if self._capture == "name" and tag == "a":
+            self._current["name"] = " ".join("".join(self._buf).split())
+            self._capture = None
+        elif self._capture == "size" and tag == "span":
+            self._current["size"] = " ".join("".join(self._buf).split())
+            self._capture = None
+        if self._in_entry and tag == "div":
+            self._entry_depth -= 1
+            if self._entry_depth <= 0:
+                if self._current["name"] and self._current["href"] and self._current["magnet"]:
+                    self.entries.append(self._current)
+                self._in_entry = False
+                self._current = None
+
+
+def parse_minerva_folder(collection, html):
+    """Parse a Minerva /browse/./<group>/<console>/ HTML page into {rom_url: rom_dict}."""
+    games = {}
+    for entry in MinervaFolderParser(html).entries:
+        name = entry["name"]
+        if PurePosixPath(name).suffix.lower() not in EXTENSIONS:
+            continue
+        rom_url = urljoin(MINERVA, entry["href"])
+        if not trusted(rom_url, "minerva"):
+            continue
+        magnet = entry["magnet"]
+        if not re.search(r"btih:[0-9a-fA-F]{40}", magnet):
+            continue
+        games.setdefault(rom_url, asdict(Rom(
+            name=name,
+            collection=collection,
+            url=rom_url,
+            size=parse_human_size(entry["size"]),
+            sha1="",
+            locked=False,
+            source=MINERVA_ARCHIVE.name,
+            magnet=magnet,
+            torrent_index=entry["index"],
+        )))
+    return games
+
+
+def minerva_catalog(collection, rel_path):
+    encoded = "/".join(quote(part, safe="") for part in rel_path.split("/"))
+    url = f"{MINERVA}/browse/./{encoded}/"
+    html = read(url, "minerva").decode("utf-8", errors="replace")
+    games = parse_minerva_folder(collection, html)
+    if not games:
+        raise ValueError(f"Minerva Archive returned no supported ROM entries for {collection}.")
+    return {rel_path: games}
+
+
+# ---------------------------------------------------------------------------
+# qBittorrent WebUI Client (Pure Stdlib)
+# ---------------------------------------------------------------------------
+
+def magnet_infohash(magnet):
+    match = re.search(r"xt=urn:btih:([0-9a-fA-F]{40})", magnet or "", re.I)
+    return match[1].lower() if match else ""
+
+
+def format_speed(bps):
+    if not bps or bps <= 0:
+        return "0 B/s"
+    if bps >= 1048576:
+        return f"{bps / 1048576:,.1f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:,.0f} KB/s"
+    return f"{int(bps)} B/s"
+
+
+class QBittorrentClient:
+    """Zero-dependency qBittorrent WebUI API v2 client with VPN interface inspection."""
+
+    def __init__(self, base_url, username="", password=""):
+        parsed = urlsplit((base_url or "").strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("qBittorrent WebUI URL must start with http:// or https:// and include a host.")
+        self.base_url = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+        self.username = (username or "").strip()
+        self.password = password or ""
+        self.cookies = CookieJar()
+        self.opener = build_opener(HTTPCookieProcessor(self.cookies))
+
+    def _call(self, path, data=None, params=None, timeout=15):
+        url = self.base_url + path
+        if params:
+            url += "?" + urlencode(params)
+        headers = {"User-Agent": USER_AGENT, "Referer": self.base_url}
+        body = None
+        if data is not None:
+            body = urlencode(data).encode("utf-8")
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        req = Request(url, data=body, headers=headers)
+        with self.opener.open(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+
+    def connect(self):
+        """Authenticate (or use localhost bypass), verify version, and inspect VPN interface binding."""
+        if self.password:
+            res = self._call("/api/v2/auth/login", data={"username": self.username, "password": self.password}).strip()
+            if res != "Ok.":
+                raise ValueError("qBittorrent rejected the username or password.")
+        try:
+            version = self._call("/api/v2/app/version").strip()
+        except HTTPError as exc:
+            if exc.code == 403:
+                if self.username and not self.password:
+                    raise ValueError(
+                        "qBittorrent requires a password. Enter your WebUI password, or tick "
+                        "'Bypass authentication for clients on localhost' in qBittorrent → Options → WebUI."
+                    ) from exc
+                raise ValueError(
+                    "qBittorrent requires authentication. Enter your WebUI username and password "
+                    "(or enable 'Bypass authentication for clients on localhost' in qBittorrent)."
+                ) from exc
+            raise
+        prefs = json.loads(self._call("/api/v2/app/preferences"))
+        iface_id = str(prefs.get("current_network_interface") or "").strip()
+        iface_name = str(prefs.get("current_interface_name") or iface_id).strip()
+        return version, iface_id, iface_name
+
+    def add_magnet_for_metadata(self, magnet_url, savepath):
+        self._call(
+            "/api/v2/torrents/add",
+            data={
+                "urls": magnet_url,
+                "savepath": str(savepath),
+                "autoTMM": "false",
+                "category": "Spine",
+                "stopCondition": "MetadataReceived",
+            },
+        )
+
+    def torrent_info(self, infohash):
+        items = json.loads(self._call("/api/v2/torrents/info", params={"hashes": infohash}))
+        return items[0] if items else None
+
+    def torrent_files(self, infohash):
+        return json.loads(self._call("/api/v2/torrents/files", params={"hash": infohash}))
+
+    def set_file_priority(self, infohash, indices, priority):
+        batch_size = 400
+        for i in range(0, len(indices), batch_size):
+            chunk = "|".join(str(idx) for idx in indices[i:i + batch_size])
+            self._call(
+                "/api/v2/torrents/filePrio",
+                data={"hash": infohash, "id": chunk, "priority": str(priority)},
+            )
+
+    def start_torrent(self, infohash):
+        try:
+            self._call("/api/v2/torrents/start", data={"hashes": infohash})
+        except HTTPError as exc:
+            if exc.code == 404:
+                self._call("/api/v2/torrents/resume", data={"hashes": infohash})
+            else:
+                raise
+
+    def stop_torrent(self, infohash):
+        try:
+            self._call("/api/v2/torrents/stop", data={"hashes": infohash})
+        except HTTPError as exc:
+            if exc.code == 404:
+                self._call("/api/v2/torrents/pause", data={"hashes": infohash})
+            else:
+                raise
+
+
+def _match_torrent_file(files, rom):
+    """Find the exact file entry inside a multi-file torrent matching rom."""
+    wanted = rom.name.casefold()
+    for entry in files:
+        if PurePosixPath(entry.get("name", "")).name.casefold() == wanted:
+            return entry
+    if 0 <= rom.torrent_index < len(files):
+        return files[rom.torrent_index]
+    raise ValueError(f"Could not locate {rom.name} inside the torrent file list.")
+
+
+def download_via_qbit(client, rom, folder, progress, cancel=None, note=None):
+    """Selectively download a single ROM from a multi-file torrent via qBittorrent WebUI."""
+    check_cancel(cancel)
+    infohash = magnet_infohash(rom.magnet)
+    if not infohash:
+        raise ValueError("This entry has no valid BitTorrent infohash.")
+    if rom.size:
+        check_space(folder, rom.size)
+
+    full_magnet = rom.magnet
+    if rom.torrent_index >= 0 and "&so=" not in full_magnet:
+        full_magnet += f"&so={rom.torrent_index}"
+    if "&tr=" not in full_magnet:
+        full_magnet += MINERVA_TRACKERS
+
+    existing = client.torrent_info(infohash)
+    is_new = existing is None
+    if is_new:
+        if note:
+            note(f"Adding {rom.collection} torrent to qBittorrent (metadata only)…")
+        client.add_magnet_for_metadata(full_magnet, folder)
+
+    # Wait for metadata / file list from peers
+    files = []
+    deadline = monotonic() + 90.0
+    while monotonic() < deadline:
+        check_cancel(cancel)
+        try:
+            files = client.torrent_files(infohash)
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            files = []
+        if files:
+            break
+        if note:
+            note(f"Fetching torrent metadata from peers for {rom.name}…")
+        if cancel is not None:
+            cancel.wait(1.0)
+        else:
+            sleep(1.0)
+    if not files:
+        raise ValueError("Timed out waiting for torrent metadata from peers.")
+
+    target_entry = _match_torrent_file(files, rom)
+    target_idx = int(target_entry["index"])
+
+    if is_new:
+        unwanted = [int(f["index"]) for f in files if int(f["index"]) != target_idx]
+        if unwanted:
+            client.set_file_priority(infohash, unwanted, 0)
+    client.set_file_priority(infohash, [target_idx], 1)
+    client.start_torrent(infohash)
+
+    try:
+        while True:
+            check_cancel(cancel)
+            info = client.torrent_info(infohash)
+            files = client.torrent_files(infohash)
+            current = next((f for f in files if int(f["index"]) == target_idx), None)
+            if current is None:
+                raise ValueError("The torrent was removed from qBittorrent before finishing.")
+            size = int(current.get("size") or rom.size or 0)
+            prog = float(current.get("progress") or 0.0)
+            done = int(size * prog) if size else 0
+            dlspeed = int(info.get("dlspeed") or 0) if info else 0
+            seeds = int(info.get("num_seeds") or 0) if info else 0
+            progress(done, size, dlspeed, seeds)
+            if prog >= 1.0:
+                save_root = Path(info["save_path"]) if (info and info.get("save_path")) else Path(folder)
+                rel = Path(*PurePosixPath(current["name"]).parts)
+                return str(save_root / rel)
+            if cancel is not None:
+                cancel.wait(1.0)
+            else:
+                sleep(1.0)
+    except DownloadCanceled:
+        try:
+            client.set_file_priority(infohash, [target_idx], 0)
+        except Exception:
+            pass
+        raise
+
+
 def scan_category(url, progress):
     groups = {}
     for identifier, scope in collections(url):
@@ -770,7 +1500,7 @@ def scan_category(url, progress):
         return [asdict(rom) for scope in scopes for rom in listed_files(identifier, scope)]
 
     results = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         pending = {
             pool.submit(scan_item, identifier, scopes): identifier
             for identifier, scopes in groups.items()
@@ -819,9 +1549,10 @@ def check_space(folder, size):
 def download(rom, destination, progress, archive_cookie="", cancel=None, note=None):
     """Save rom to destination.
 
-    If the connection drops part-way, reconnect and ask the host for the rest
-    of the file instead of starting over. The finished file is still checked
-    against the listed size and SHA-1 as a whole.
+    If the connection drops part-way and the host supports byte ranges,
+    reconnect and ask the host for the rest of the file instead of starting
+    over. The finished file is checked against the listed size and published
+    checksum (SHA-256, SHA-1, MD5, or CRC32) as a whole.
     """
     check_cancel(cancel)
     if destination.exists():
@@ -829,9 +1560,11 @@ def download(rom, destination, progress, archive_cookie="", cancel=None, note=No
     provider = source_by_name(rom.source)
     service = provider.download_service or "archive"
     cookie = archive_cookie if provider.supports_auth else ""
+    algo, expected_digest = rom_checksum(rom)
+    verifier = HashVerifier(algo)
     written = 0
     expected = rom.size
-    digest = hashlib.sha1()
+    supports_ranges = True
     stalls = 0
     check_space(destination.parent, expected)
     with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".part", delete=False) as output:
@@ -840,15 +1573,32 @@ def download(rom, destination, progress, archive_cookie="", cancel=None, note=No
             while True:
                 before = written
                 try:
+                    start_at = written if (written and supports_ranges) else 0
+                    if written and not supports_ranges:
+                        output.seek(0)
+                        output.truncate()
+                        written = before = 0
+                        verifier.reset()
                     try:
-                        source = request(rom.url, service, cookie, written)
-                    except HTTPError:
+                        source = request(rom.url, service, cookie, start_at)
+                    except HTTPError as exc:
+                        if exc.code == 416 and start_at:
+                            # Host refused the byte range: restart cleanly from byte 0.
+                            supports_ranges = False
+                            output.seek(0)
+                            output.truncate()
+                            written = before = 0
+                            verifier.reset()
+                            continue
                         raise
                     except (OSError, HTTPException) as exc:
                         raise ConnectionDropped(str(exc)) from exc
                     with source:
                         if source.headers.get_content_type() in {"text/html", "application/json", "application/xhtml+xml"}:
                             raise ValueError("The host returned a page instead of a file.")
+                        accept_ranges = (source.headers.get("Accept-Ranges") or "").strip().lower()
+                        if accept_ranges == "none":
+                            supports_ranges = False
                         resumed = (source.status == 206 and (source.headers.get("Content-Range") or "")
                                    .startswith(f"bytes {written}-"))
                         if written and not resumed:
@@ -858,7 +1608,7 @@ def download(rom, destination, progress, archive_cookie="", cancel=None, note=No
                             output.seek(0)
                             output.truncate()
                             written = before = 0
-                            digest = hashlib.sha1()
+                            verifier.reset()
                         if not written and not expected:
                             content_length = source.headers.get("Content-Length")
                             if content_length and content_length.isdecimal():
@@ -875,7 +1625,7 @@ def download(rom, destination, progress, archive_cookie="", cancel=None, note=No
                             written += len(chunk)
                             if expected and written > expected:
                                 raise ValueError("The download exceeds the listed file size.")
-                            digest.update(chunk)
+                            verifier.update(chunk)
                             output.write(chunk)
                             progress(written, expected)
                     if expected and written < expected:
@@ -888,14 +1638,18 @@ def download(rom, destination, progress, archive_cookie="", cancel=None, note=No
                     if not written or stalls >= 3:
                         raise OSError(f"The connection was lost ({exc}).") from exc
                     if note:
-                        note(f"Connection lost at {written / 1048576:,.1f} MiB. Reconnecting…")
+                        if supports_ranges:
+                            note(f"Connection lost at {written / 1048576:,.1f} MiB. Reconnecting…")
+                        else:
+                            note("Connection lost (host does not support resume). Restarting…")
                     if cancel is not None:
                         cancel.wait(3 * (stalls + 1))
                     check_cancel(cancel)
             if not written or (expected and written != expected):
                 raise ValueError("The download is incomplete.")
-            if rom.sha1 and digest.hexdigest() != rom.sha1:
-                raise ValueError("The file did not match the published SHA-1.")
+            if expected_digest and verifier.hexdigest() != expected_digest:
+                label = CHECKSUM_LABELS.get(algo, algo.upper())
+                raise ValueError(f"The file did not match the published {label}.")
             output.close()
             check_cancel(cancel)
             os.rename(partial, destination)
@@ -1364,11 +2118,14 @@ def format_count(count):
     return f"{count:,}"
 
 
-def center_over(dialog, parent, width, height):
+def center_over(dialog, parent, width, height=None):
     parent.update_idletasks()
-    x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
-    y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
-    dialog.geometry(f"{width}x{height}+{x}+{y}")
+    dialog.update_idletasks()
+    w = max(width, dialog.winfo_reqwidth())
+    h = max(height or 0, dialog.winfo_reqheight())
+    x = parent.winfo_rootx() + max(0, (parent.winfo_width() - w) // 2)
+    y = parent.winfo_rooty() + max(0, (parent.winfo_height() - h) // 2)
+    dialog.geometry(f"{w}x{h}+{x}+{y}")
 
 
 # ---------------------------------------------------------------------------
@@ -1429,7 +2186,7 @@ class SignInDialog(tk.Toplevel):
 
         self.bind("<Return>", lambda _: self._submit())
         self.bind("<Escape>", lambda _: self.destroy())
-        center_over(self, parent, 420, 320)
+        center_over(self, parent, 420)
         apply_dark_titlebar(self, SURFACE)
         self.email_entry.focus_set()
 
@@ -1446,6 +2203,93 @@ class SignInDialog(tk.Toplevel):
             self.password_entry.focus_set()
             return
         self.result = (email, password)
+        self.destroy()
+
+
+class QBittorrentDialog(tk.Toplevel):
+    """Dark-themed modal dialog to connect Spine to a qBittorrent WebUI instance."""
+
+    def __init__(self, parent, *, initial_url="", initial_user="", connected=False, status_note=""):
+        super().__init__(parent)
+        self.result = None
+        self.title("Connect qBittorrent")
+        self.configure(background=SURFACE)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        body = tk.Frame(self, bg=SURFACE, padx=24, pady=20)
+        body.pack(fill="both", expand=True)
+
+        header = tk.Frame(body, bg=SURFACE)
+        header.pack(fill="x")
+        tk.Label(header, text="●", bg=SURFACE, fg=MINERVA_ARCHIVE.accent, font=(FONT_FAMILY, 11)).pack(side="left", padx=(0, 8))
+        tk.Label(header, text="qBittorrent WebUI", bg=SURFACE, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(side="left")
+
+        tk.Label(
+            body,
+            text="Connect to qBittorrent for selective single-file downloads from Minerva Archive torrents.",
+            bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9), justify="left", wraplength=410,
+        ).pack(anchor="w", pady=(6, 14))
+
+        if status_note:
+            tk.Label(
+                body, text=status_note, bg=SURFACE2, fg=MUTED,
+                font=(FONT_FAMILY, 9), padx=10, pady=6, anchor="w", justify="left", wraplength=390,
+            ).pack(fill="x", pady=(0, 12))
+
+        tk.Label(body, text="WebUI URL", bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        self.url_var = tk.StringVar(value=initial_url or "http://127.0.0.1:8080")
+        self.url_entry = ttk.Entry(body, textvariable=self.url_var, width=46)
+        self.url_entry.pack(fill="x", pady=(4, 10))
+
+        tk.Label(body, text="Username (optional if localhost bypass is enabled)", bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        self.user_var = tk.StringVar(value=initial_user)
+        ttk.Entry(body, textvariable=self.user_var, width=46).pack(fill="x", pady=(4, 10))
+
+        tk.Label(body, text="Password (kept in memory only)", bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        self.pw_var = tk.StringVar()
+        self.pw_entry = ttk.Entry(body, textvariable=self.pw_var, show="•", width=46)
+        self.pw_entry.pack(fill="x", pady=(4, 6))
+
+        self.show_pw = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            body, text="Show password", variable=self.show_pw, command=self._toggle_pw,
+        ).pack(anchor="w")
+
+        tk.Label(
+            body,
+            text="Safety tip: Torrents share your IP with peers. In qBittorrent → Tools → Options → Advanced, "
+                 "bind 'Network interface' to your VPN adapter. Spine will check this setting automatically.",
+            bg=SURFACE, fg=SUBTLE, font=(FONT_FAMILY, 8), justify="left", wraplength=410,
+        ).pack(anchor="w", pady=(10, 16))
+
+        actions = tk.Frame(body, bg=SURFACE)
+        actions.pack(fill="x")
+        if connected:
+            ttk.Button(actions, text="Disconnect", style="Subtle.TButton", command=self._disconnect).pack(side="left")
+        ttk.Button(actions, text="Connect", style="Primary.TButton", command=self._submit).pack(side="right")
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side="right", padx=(0, 8))
+
+        self.bind("<Return>", lambda _: self._submit())
+        self.bind("<Escape>", lambda _: self.destroy())
+        center_over(self, parent, 460)
+        apply_dark_titlebar(self, SURFACE)
+        self.url_entry.focus_set()
+
+    def _toggle_pw(self):
+        self.pw_entry.configure(show="" if self.show_pw.get() else "•")
+
+    def _disconnect(self):
+        self.result = ("disconnect", "", "")
+        self.destroy()
+
+    def _submit(self):
+        url = self.url_var.get().strip()
+        if not url:
+            self.url_entry.focus_set()
+            return
+        self.result = ("connect", url, self.user_var.get().strip(), self.pw_var.get())
         self.destroy()
 
 
@@ -1553,11 +2397,11 @@ class NavItem(tk.Frame):
 # ---------------------------------------------------------------------------
 
 COLUMNS = [
-    ("file", "File or title", 370, "w"),
+    ("file", "File or title", 362, "w"),
     ("collection", "Collection", 195, "w"),
     ("source", "Source", 130, "w"),
     ("size", "Size", 96, "e"),
-    ("access", "Access", 116, "w"),
+    ("access", "Access", 124, "w"),
 ]
 PAGE = 500
 
@@ -1617,6 +2461,12 @@ class App(tk.Tk):
         self.header_subtitle = tk.StringVar()
         self.account_status = tk.StringVar(value="Signed out")
         self.library_short = tk.StringVar()
+        self.save_nps_keys = tk.BooleanVar(value=self.settings.get("nps_save_keys", "1") != "0")
+        self.qbit_client = None
+        self.qbit_version = ""
+        self.qbit_iface = ""
+        self.qbit_iface_name = ""
+        self.qbit_status = tk.StringVar(value="qBittorrent · Not connected")
 
         # Navigation widget registries
         self.source_nav_items = {}
@@ -1824,6 +2674,29 @@ class App(tk.Tk):
         )
         self.account_button.pack(side="left", padx=(0, 10))
 
+        # Source-specific companion keys toggle (shown only for NoPayStation)
+        self.keys_frame = tk.Frame(header_right, bg=SURFACE)
+        ttk.Checkbutton(
+            self.keys_frame,
+            text="Save .rap / .zrif keys",
+            variable=self.save_nps_keys,
+            command=self._toggle_nps_keys,
+        ).pack(side="left", padx=(0, 12))
+
+        # Source-specific qBittorrent connection & VPN status (shown only for torrent sources)
+        self.qbit_frame = tk.Frame(header_right, bg=SURFACE)
+        self.qbit_dot = tk.Label(self.qbit_frame, text="●", bg=SURFACE, fg=SUBTLE, font=(FONT_FAMILY, 8))
+        self.qbit_dot.pack(side="left", padx=(0, 5))
+        tk.Label(
+            self.qbit_frame, textvariable=self.qbit_status, bg=SURFACE, fg=MUTED,
+            font=(FONT_FAMILY, 9),
+        ).pack(side="left", padx=(0, 10))
+        self.qbit_button = ttk.Button(
+            self.qbit_frame, text="qBittorrent", style="TButton",
+            command=self.configure_qbit,
+        )
+        self.qbit_button.pack(side="left", padx=(0, 10))
+
         self.refresh = ttk.Button(header_right, text="Refresh all", command=self.reload)
         self.refresh.pack(side="right")
 
@@ -1912,6 +2785,8 @@ class App(tk.Tk):
         self.tree.tag_configure("access_owned", foreground=SUCCESS)
         self.tree.tag_configure("access_locked", foreground=WARNING)
         self.tree.tag_configure("access_blue", foreground="#B8D4FF")
+        self.tree.tag_configure("access_nps", foreground="#7CE8DA")
+        self.tree.tag_configure("access_torrent", foreground="#C8B6FF")
         self.tree.tag_configure("access_zip", foreground="#D6C8FF")
         self.tree.tag_configure("access_public", foreground=TEXT)
 
@@ -2144,11 +3019,11 @@ class App(tk.Tk):
     def _update_table_columns(self):
         if self.active_source == ALL_SOURCES:
             self.tree.configure(displaycolumns=("file", "collection", "source", "size", "access"))
-            self.tree.column("file", width=370)
+            self.tree.column("file", width=362)
             self.tree.column("collection", width=195)
         else:
             self.tree.configure(displaycolumns=("file", "collection", "size", "access"))
-            self.tree.column("file", width=470)
+            self.tree.column("file", width=462)
             self.tree.column("collection", width=225)
             if self.sort_column == "source":
                 self.sort_column, self.sort_reverse = "file", False
@@ -2167,6 +3042,8 @@ class App(tk.Tk):
             self.header_subtitle.set(f"{cat_src.name} · {entry['read']}/{entry['total']} listings read · {checked}{err_note}")
             self.refresh.configure(text="Refresh category")
             show_auth = cat_src.supports_auth
+            show_keys = cat_src.supports_companion_keys
+            show_qbit = cat_src.supports_torrent
         elif provider is not None:
             self.header_dot.configure(fg=provider.accent)
             self.header_title.set(provider.name)
@@ -2174,6 +3051,8 @@ class App(tk.Tk):
             self.header_subtitle.set(f"{provider.subtitle} · {cat_count} categor{'ies' if cat_count != 1 else 'y'}")
             self.refresh.configure(text=f"Refresh {provider.name}")
             show_auth = provider.supports_auth
+            show_keys = provider.supports_companion_keys
+            show_qbit = provider.supports_torrent
         else:
             self.header_dot.configure(fg=ACCENT)
             self.header_title.set("All Sources")
@@ -2181,12 +3060,24 @@ class App(tk.Tk):
             self.header_subtitle.set(f"{source_names} · {len(self.catalog)} categories indexed")
             self.refresh.configure(text="Refresh all")
             show_auth = any(src.supports_auth for src in SOURCES)
+            show_keys = False
+            show_qbit = False
 
         if show_auth:
             self._update_account_status_text()
             self.auth_frame.pack(side="left")
         else:
             self.auth_frame.pack_forget()
+
+        if show_keys:
+            self.keys_frame.pack(side="left")
+        else:
+            self.keys_frame.pack_forget()
+
+        if show_qbit:
+            self.qbit_frame.pack(side="left")
+        else:
+            self.qbit_frame.pack_forget()
 
         # Hide "Downloadable only" filter on sources that don't have locked items
         if show_auth:
@@ -2483,6 +3374,13 @@ class App(tk.Tk):
     def owned(self, rom):
         return bool(self.owned_names) and Path(self.filename(rom)).stem.casefold() in self.owned_names
 
+    def _toggle_nps_keys(self):
+        self.settings["nps_save_keys"] = "1" if self.save_nps_keys.get() else "0"
+        try:
+            save_state("settings.json", self.settings)
+        except OSError as exc:
+            self.sync_status.set(f"Could not save key preference · {exc}")
+
     def access(self, rom):
         if self.owned(rom):
             return "In library"
@@ -2492,6 +3390,10 @@ class App(tk.Tk):
             return "ZIP member" if rom.archive_member else "Check access"
         if rom.archive_member:
             return "ZIP member"
+        if rom.rap_hex:
+            return "Public + RAP"
+        if rom.zrif:
+            return "Public + zRIF"
         return source_by_name(rom.source).default_access
 
     def _access_tag(self, rom, access_label):
@@ -2501,6 +3403,10 @@ class App(tk.Tk):
             return "access_locked"
         if access_label == "ZIP member":
             return "access_zip"
+        if access_label == "Torrent":
+            return "access_torrent"
+        if access_label in {"Public + RAP", "Public + zRIF"}:
+            return "access_nps"
         if source_by_name(rom.source).defers_filename:
             return "access_blue"
         return "access_public"
@@ -2702,6 +3608,88 @@ class App(tk.Tk):
 
         self.background(lambda: archive_sign_in(email, password), ready, failed)
 
+    # -- qBittorrent WebUI Connection & VPN Check ---------------------------
+
+    def _update_qbit_status(self):
+        if self.qbit_client is None:
+            self.qbit_dot.configure(fg=SUBTLE)
+            self.qbit_status.set("qBittorrent · Not connected")
+            return
+        if self.qbit_iface:
+            label = self.qbit_iface_name or self.qbit_iface
+            if len(label) > 20:
+                label = label[:19] + "…"
+            self.qbit_dot.configure(fg=SUCCESS)
+            self.qbit_status.set(f"qBittorrent · VPN: {label}")
+        else:
+            self.qbit_dot.configure(fg=WARNING)
+            self.qbit_status.set("qBittorrent · No VPN bound")
+
+    def configure_qbit(self):
+        note = ""
+        if self.qbit_client is not None:
+            if self.qbit_iface:
+                note = f"Connected to qBittorrent {self.qbit_version} · Bound interface: {self.qbit_iface_name or self.qbit_iface}"
+            else:
+                note = f"Connected to qBittorrent {self.qbit_version} · Warning: set to Any interface (no VPN bound)."
+        dialog = QBittorrentDialog(
+            self,
+            initial_url=self.settings.get("qbit_url", "http://127.0.0.1:8080"),
+            initial_user=self.settings.get("qbit_user", "admin"),
+            connected=self.qbit_client is not None,
+            status_note=note,
+        )
+        self.wait_window(dialog)
+        if not dialog.result:
+            return
+        action = dialog.result[0]
+        if action == "disconnect":
+            self.qbit_client = None
+            self.qbit_version = ""
+            self.qbit_iface = ""
+            self.qbit_iface_name = ""
+            self._update_qbit_status()
+            return
+        _, url, username, password = dialog.result
+        self.qbit_dot.configure(fg=WARNING)
+        self.qbit_status.set("qBittorrent · Connecting…")
+        self.qbit_button.configure(state="disabled")
+
+        def connect_job():
+            client = QBittorrentClient(url, username, password)
+            version, iface_id, iface_name = client.connect()
+            return client, version, iface_id, iface_name
+
+        def ready(res):
+            client, version, iface_id, iface_name = res
+            self.qbit_client = client
+            self.qbit_version = version
+            self.qbit_iface = iface_id
+            self.qbit_iface_name = iface_name
+            self.qbit_button.configure(state="normal")
+            self.settings["qbit_url"] = client.base_url
+            self.settings["qbit_user"] = username
+            try:
+                save_state("settings.json", self.settings)
+            except OSError:
+                pass
+            self._update_qbit_status()
+            if not iface_id:
+                messagebox.showwarning(
+                    "VPN interface not bound",
+                    f"Connected to qBittorrent {version}, but qBittorrent's Network Interface is set to 'Any interface'.\n\n"
+                    "Torrents share your IP address with peers. For safety, bind qBittorrent to your VPN adapter in:\n"
+                    "qBittorrent → Tools → Options → Advanced → Network interface.",
+                    parent=self,
+                )
+
+        def failed(error):
+            self.qbit_button.configure(state="normal")
+            self._update_qbit_status()
+            messagebox.showerror("qBittorrent connection", f"Could not connect to qBittorrent WebUI:\n\n{error}", parent=self)
+
+        self.background(connect_job, ready, failed)
+
     # -- Source Page & Download Actions -------------------------------------
 
     def open_source_page(self):
@@ -2739,16 +3727,26 @@ class App(tk.Tk):
 
     def save(self):
         roms = [rom for rom in self.selected_all() if self.downloadable(rom)]
+        if not roms:
+            return
+        if any(source_by_name(rom.source).supports_torrent for rom in roms) and self.qbit_client is None:
+            if messagebox.askyesno(
+                "Connect qBittorrent",
+                "Minerva Archive downloads use qBittorrent WebUI for selective single-file torrenting.\n\n"
+                "Would you like to connect qBittorrent now?",
+                parent=self,
+            ):
+                self.configure_qbit()
+            return
         if len(roms) > 1:
             self.save_many(roms)
-            return
-        if not roms:
             return
         rom = roms[0]
         provider = source_by_name(rom.source)
         if provider.defers_filename:
+            title = "Choose where qBittorrent should save the ROM" if provider.supports_torrent else "Choose where to save the ROM"
             folder = filedialog.askdirectory(
-                parent=self, title="Choose where to save the ROM",
+                parent=self, title=title,
                 initialdir=self.download_folder(rom), mustexist=True,
             )
             if not folder:
@@ -2816,9 +3814,21 @@ class App(tk.Tk):
             return
         size = f" ({format_size(total)})" if total else ""
         where = f"{folder}, each in its console folder where one exists" if by_console else str(folder)
-        unverified = sum(not rom.sha1 for rom, _, _ in plan)
+        unverified = sum(
+            not rom_checksum(rom)[1] and not source_by_name(rom.source).supports_torrent
+            for rom, _, _ in plan
+        )
         if unverified:
             notes += f"\n• {unverified} cannot be verified: the source publishes no checksum"
+        torrents = sum(source_by_name(rom.source).supports_torrent for rom, _, _ in plan)
+        if torrents:
+            notes += f"\n• {torrents} will download selectively via qBittorrent (BitTorrent piece hashes verified)"
+            if not self.qbit_iface:
+                notes += "\n• WARNING: qBittorrent is not bound to a VPN interface (IP visible to swarm)"
+        if self.save_nps_keys.get():
+            with_keys = sum(bool(rom.rap_hex or rom.zrif) for rom, _, _ in plan)
+            if with_keys:
+                notes += f"\n• {with_keys} will also save companion .rap / .zrif key files"
         if not messagebox.askokcancel(
             "Confirm downloads",
             f"Queue {len(plan)} files{size} into {where}?{notes}"
@@ -2933,13 +3943,28 @@ class App(tk.Tk):
                 f"{free / 1073741824:,.2f} GB free.", parent=self,
             )
             return
-        unverified = "" if rom.sha1 else (
-            "\n\nThis source publishes no checksum for this file, so Spine cannot confirm "
-            "it is the file that was listed."
-        )
+        provider = source_by_name(rom.source)
+        algo, digest = rom_checksum(rom)
+        if provider.supports_torrent:
+            hash_note = "\n\nSelectively downloaded via qBittorrent (verified by BitTorrent piece hashes)."
+            if not self.qbit_iface:
+                hash_note += "\nWARNING: qBittorrent is not bound to a VPN interface (your IP is visible to peers)."
+        elif digest:
+            hash_note = f"\n\nVerified with {CHECKSUM_LABELS.get(algo, algo.upper())} on completion."
+        else:
+            hash_note = (
+                "\n\nThis source publishes no checksum for this file, so Spine cannot confirm "
+                "it is the file that was listed."
+            )
+        key_note = ""
+        if self.save_nps_keys.get() and rom.content_id:
+            if rom.rap_hex:
+                key_note = f"\nAlso saves {rom.content_id}.rap beside the file."
+            elif rom.zrif:
+                key_note = f"\nAlso saves {rom.content_id}.zrif.txt beside the file."
         if not messagebox.askokcancel(
             "Confirm download",
-            f"Download {rom.name} to {destination}?{unverified}"
+            f"Download {rom.name} to {destination}?{hash_note}{key_note}"
             "\n\nContinue if you have permission to download this file.",
             parent=self,
         ):
@@ -3230,6 +4255,12 @@ class App(tk.Tk):
                     parent=self.download_window,
                 )
                 return
+            if source_by_name(job.rom.source).supports_torrent and self.qbit_client is None:
+                messagebox.showinfo(
+                    "qBittorrent", "Connect qBittorrent before retrying this torrent download.",
+                    parent=self.download_window,
+                )
+                return
             job.status, job.detail = "Queued", ""
             self.update_downloads()
             self.run_queue()
@@ -3255,6 +4286,8 @@ class App(tk.Tk):
         self._set_transfer_progress(indeterminate=True)
         self.update_downloads()
         archive_cookie = self.archive_cookie if provider.supports_auth else ""
+        qbit_client = self.qbit_client if provider.supports_torrent else None
+        save_keys = self.save_nps_keys.get() and provider.supports_companion_keys
         last_update = float("-inf")
 
         def progress(payload):
@@ -3281,6 +4314,18 @@ class App(tk.Tk):
                 else:
                     msg = f"{rom.name} · {written / 1048576:,.2f} MiB received"
                     self.events.put((progress, (msg, None)))
+
+        def report_torrent(written, expected, dlspeed, seeds):
+            if expected:
+                pct = min(100.0, (written / expected) * 100.0)
+                msg = (
+                    f"{rom.name} · {format_size(written)} / {format_size(expected)} "
+                    f"({pct:.0f}%) · {format_speed(dlspeed)} · {seeds} seed{'s' if seeds != 1 else ''}"
+                )
+                self.events.put((progress, (msg, written / expected)))
+            else:
+                msg = f"{rom.name} · {format_speed(dlspeed)} · {seeds} seed{'s' if seeds != 1 else ''}"
+                self.events.put((progress, (msg, None)))
 
         def finish(status, detail, saved_path=""):
             job.status, job.detail, job.saved_path = status, detail, saved_path
@@ -3310,6 +4355,14 @@ class App(tk.Tk):
 
         def transfer():
             check_cancel(cancel)
+            if provider.supports_torrent:
+                if qbit_client is None:
+                    raise ValueError("Connect qBittorrent and retry this file.")
+                saved_file = download_via_qbit(
+                    qbit_client, rom, folder, report_torrent, cancel,
+                    lambda text: self.events.put((progress, (text, None))),
+                )
+                return "Completed", f"Saved to {saved_file} · BitTorrent pieces verified", saved_file
             if rom.locked and not archive_cookie:
                 raise ValueError("Sign in to Internet Archive and retry this file.")
             file = rom
@@ -3335,8 +4388,14 @@ class App(tk.Tk):
                 raise ValueError(f"Could not download {target.name}: HTTP {exc.code}") from exc
             except (OSError, ValueError) as exc:
                 raise ValueError(f"Could not save {target.name}: {exc}") from exc
-            checksum = "SHA-1 matched" if file.sha1 else "not verified (the source publishes no checksum)"
-            return "Completed", f"Saved to {target} · {checksum}", str(target)
+            algo, digest = rom_checksum(file)
+            if digest:
+                checksum = f"{CHECKSUM_LABELS.get(algo, algo.upper())} matched"
+            else:
+                checksum = "not verified (the source publishes no checksum)"
+            key_status = provider.write_companion_keys(file, target) if save_keys else ""
+            extra = f" · {key_status}" if key_status else ""
+            return "Completed", f"Saved to {target} · {checksum}{extra}", str(target)
 
         self.background(transfer, saved, failed, daemon=False)
 
