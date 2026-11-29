@@ -1,0 +1,74 @@
+# Publishing a new release: update release-notes.md, bump APP_VERSION in
+# spine_rom_downloader.pyw, and push to main. If no release exists for that
+# version yet, GitHub builds Spine-ROM-Downloader.exe on Windows and publishes
+# release v<version> with the executable and its SHA-256 checksum.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      new: ${{ steps.ver.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Syntax check
+        run: python -m py_compile spine_rom_downloader.pyw
+      - name: Version and whether it is already released
+        id: ver
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $line = Select-String -Path spine_rom_downloader.pyw -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw "Could not find APP_VERSION in spine_rom_downloader.pyw" }
+          $v = $line.Matches[0].Groups[1].Value
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          gh release view "v$v" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "new=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "new=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+  release:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+      - name: Build Spine-ROM-Downloader.exe
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Spine-ROM-Downloader spine_rom_downloader.pyw
+      - name: Compute SHA-256
+        shell: pwsh
+        run: |
+          $exe = "dist/Spine-ROM-Downloader.exe"
+          if (-not (Test-Path $exe)) { throw "Expected build artifact $exe not found" }
+          $h = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$exe.sha256" -Value "$h  Spine-ROM-Downloader.exe" -NoNewline
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.check.outputs.version }}
+          name: Spine ROM Downloader ${{ needs.check.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          body_path: release-notes.md
+          files: |
+            dist/Spine-ROM-Downloader.exe
+            dist/Spine-ROM-Downloader.exe.sha256

@@ -26,13 +26,13 @@ from operator import itemgetter
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from time import monotonic, sleep
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 APP_NAME = "Spine ROM Downloader"
-APP_VERSION = "0.3"
+APP_VERSION = "0.4.0"
 USER_AGENT = f"Spine-ROM-Downloader/{APP_VERSION} (+https://github.com/paperwolf2350-lab/Spine-Rom-Downloader)"
 ALL_SOURCES = "__all__"
 ALL_CATEGORIES = "__all__"
@@ -1828,6 +1828,119 @@ def enable_windows_dpi_awareness():
             pass
 
 
+def get_monitor_work_area(window):
+    """Return (x, y, width, height) of the usable work area (excluding taskbar) in physical pixels."""
+    if os.name == "nt":
+        try:
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", ctypes.c_ulong),
+                    ("rcMonitor", RECT),
+                    ("rcWork", RECT),
+                    ("dwFlags", ctypes.c_ulong),
+                ]
+
+            user32 = ctypes.windll.user32
+            window.update_idletasks()
+            hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+            hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            if hmon:
+                info = MONITORINFO()
+                info.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                    rc = info.rcWork
+                    w, h = rc.right - rc.left, rc.bottom - rc.top
+                    if w > 0 and h > 0:
+                        return rc.left, rc.top, w, h
+
+            rect = RECT()
+            if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                w, h = rect.right - rect.left, rect.bottom - rect.top
+                if w > 0 and h > 0:
+                    return rect.left, rect.top, w, h
+        except Exception:
+            pass
+
+    sw = max(640, int(window.winfo_screenwidth()))
+    sh = max(480, int(window.winfo_screenheight()))
+    return 0, 0, sw, sh
+
+
+def get_window_dpi(window):
+    """Return the active display DPI (96 = 100%, 144 = 150%, 192 = 200%, 288 = 300%)."""
+    if os.name == "nt":
+        try:
+            user32 = ctypes.windll.user32
+            window.update_idletasks()
+            hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+            dpi = 0
+            if hasattr(user32, "GetDpiForWindow"):
+                dpi = int(user32.GetDpiForWindow(hwnd))
+            if not dpi and hasattr(user32, "GetDpiForSystem"):
+                dpi = int(user32.GetDpiForSystem())
+            if dpi >= 72:
+                return float(dpi)
+        except Exception:
+            pass
+    try:
+        dpi = float(window.winfo_fpixels("1i"))
+        if dpi >= 72.0:
+            return dpi
+    except Exception:
+        pass
+    return 96.0
+
+
+def compute_ui_scale(window):
+    """Compute a unified pixel+font scale locked to monitor DPI and clamped to the monitor work area."""
+    dpi_scale = max(1.0, get_window_dpi(window) / 96.0)
+    _, _, work_w, work_h = get_monitor_work_area(window)
+    # Keep at least ~960x620 logical units of usable workspace so high-DPI TVs
+    # (e.g. 4K @ 300% = 1280x720 or 1080p @ 200% = 960x540) never clip or overlap.
+    max_scale_w = (work_w * 0.94) / 960.0
+    max_scale_h = (work_h * 0.90) / 620.0
+    return max(0.85, min(dpi_scale, max_scale_w, max_scale_h))
+
+
+class UiMetrics:
+    """Unified DPI scaling helper keeping pixel geometry and pixel-sized fonts in lockstep."""
+
+    def __init__(self, scale=1.0):
+        self.scale = max(0.75, float(scale))
+
+    def s(self, px):
+        if px == 0:
+            return 0
+        return max(1, round(px * self.scale))
+
+    def pad(self, first, second=None):
+        if second is None:
+            return self.s(first)
+        return (self.s(first), self.s(second))
+
+    def font_px(self, pt):
+        return max(9, round(pt * (96.0 / 72.0) * self.scale))
+
+    def font(self, pt, *styles):
+        return (FONT_FAMILY, -self.font_px(pt), *styles)
+
+    def measure_rowheight(self, master):
+        try:
+            body_font = tkfont.Font(root=master, family=FONT_FAMILY, size=-self.font_px(10))
+            linespace = int(body_font.metrics("linespace"))
+        except Exception:
+            linespace = self.s(18)
+        return max(self.s(32), linespace + self.s(14))
+
+
 def apply_dark_titlebar(window, caption_hex=BG):
     """Apply Windows 10/11 immersive dark mode and Midnight caption color."""
     if os.name != "nt":
@@ -1880,31 +1993,32 @@ def build_app_icon(window):
     return img
 
 
-def apply_theme(window):
+def apply_theme(window, ui=None):
+    ui = ui or UiMetrics(1.0)
     window.configure(background=BG)
     style = ttk.Style(window)
     style.theme_use("clam")
 
-    style.configure(".", font=(FONT_FAMILY, 10), background=BG, foreground=TEXT)
+    style.configure(".", font=ui.font(10), background=BG, foreground=TEXT)
     style.configure("TFrame", background=BG)
     style.configure("Surface.TFrame", background=SURFACE)
     style.configure("Sidebar.TFrame", background=SIDEBAR_BG)
     style.configure("Card.TFrame", background=SURFACE)
 
-    style.configure("TLabel", background=BG, foreground=TEXT, font=(FONT_FAMILY, 10))
-    style.configure("Muted.TLabel", background=BG, foreground=MUTED, font=(FONT_FAMILY, 9))
-    style.configure("Surface.TLabel", background=SURFACE, foreground=TEXT, font=(FONT_FAMILY, 10))
-    style.configure("SurfaceMuted.TLabel", background=SURFACE, foreground=MUTED, font=(FONT_FAMILY, 9))
-    style.configure("SurfaceTitle.TLabel", background=SURFACE, foreground=TEXT, font=(FONT_FAMILY, 14, "bold"))
-    style.configure("Sidebar.TLabel", background=SIDEBAR_BG, foreground=TEXT, font=(FONT_FAMILY, 10))
-    style.configure("SidebarMuted.TLabel", background=SIDEBAR_BG, foreground=MUTED, font=(FONT_FAMILY, 9))
-    style.configure("Section.TLabel", background=SIDEBAR_BG, foreground=SUBTLE, font=(FONT_FAMILY, 8, "bold"))
+    style.configure("TLabel", background=BG, foreground=TEXT, font=ui.font(10))
+    style.configure("Muted.TLabel", background=BG, foreground=MUTED, font=ui.font(9))
+    style.configure("Surface.TLabel", background=SURFACE, foreground=TEXT, font=ui.font(10))
+    style.configure("SurfaceMuted.TLabel", background=SURFACE, foreground=MUTED, font=ui.font(9))
+    style.configure("SurfaceTitle.TLabel", background=SURFACE, foreground=TEXT, font=ui.font(14, "bold"))
+    style.configure("Sidebar.TLabel", background=SIDEBAR_BG, foreground=TEXT, font=ui.font(10))
+    style.configure("SidebarMuted.TLabel", background=SIDEBAR_BG, foreground=MUTED, font=ui.font(9))
+    style.configure("Section.TLabel", background=SIDEBAR_BG, foreground=SUBTLE, font=ui.font(8, "bold"))
 
     # Standard secondary button
     style.configure(
         "TButton",
-        font=(FONT_FAMILY, 9, "bold"),
-        padding=(13, 7),
+        font=ui.font(9, "bold"),
+        padding=ui.pad(13, 7),
         background=SURFACE2,
         foreground=TEXT,
         borderwidth=1,
@@ -1924,8 +2038,8 @@ def apply_theme(window):
     # Compact subtle button (for chips / inline actions)
     style.configure(
         "Subtle.TButton",
-        font=(FONT_FAMILY, 9),
-        padding=(10, 5),
+        font=ui.font(9),
+        padding=ui.pad(10, 5),
         background=SURFACE,
         foreground=MUTED,
         borderwidth=1,
@@ -1945,8 +2059,8 @@ def apply_theme(window):
     # Active filter chip button
     style.configure(
         "ChipActive.TButton",
-        font=(FONT_FAMILY, 9, "bold"),
-        padding=(10, 5),
+        font=ui.font(9, "bold"),
+        padding=ui.pad(10, 5),
         background=ACCENT_SELECT_BG,
         foreground="#FFD4C7",
         borderwidth=1,
@@ -1965,8 +2079,8 @@ def apply_theme(window):
     # Primary Spine terracotta button
     style.configure(
         "Primary.TButton",
-        font=(FONT_FAMILY, 9, "bold"),
-        padding=(16, 8),
+        font=ui.font(9, "bold"),
+        padding=ui.pad(16, 8),
         background=ACCENT,
         foreground="#FFFFFF",
         borderwidth=1,
@@ -1986,7 +2100,8 @@ def apply_theme(window):
     # Entry
     style.configure(
         "TEntry",
-        padding=(10, 7),
+        font=ui.font(10),
+        padding=ui.pad(10, 7),
         fieldbackground=SURFACE,
         foreground=TEXT,
         insertcolor=TEXT,
@@ -2003,7 +2118,8 @@ def apply_theme(window):
         foreground=MUTED,
         indicatorbackground=SURFACE2,
         indicatorforeground=TEXT,
-        font=(FONT_FAMILY, 9),
+        indicatorsize=ui.s(14),
+        font=ui.font(9),
     )
     style.map(
         "TCheckbutton",
@@ -2018,10 +2134,10 @@ def apply_theme(window):
         background=SURFACE,
         fieldbackground=SURFACE,
         foreground=TEXT,
-        rowheight=32,
+        rowheight=ui.measure_rowheight(window),
         borderwidth=0,
         relief="flat",
-        font=(FONT_FAMILY, 10),
+        font=ui.font(10),
     )
     style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
     style.map(
@@ -2037,10 +2153,10 @@ def apply_theme(window):
     )
     style.configure(
         "Treeview.Heading",
-        font=(FONT_FAMILY, 9, "bold"),
+        font=ui.font(9, "bold"),
         background=SURFACE2,
         foreground=MUTED,
-        padding=(10, 8),
+        padding=ui.pad(10, 8),
         relief="flat",
         borderwidth=0,
     )
@@ -2060,7 +2176,7 @@ def apply_theme(window):
         lightcolor=SURFACE2,
         darkcolor=SURFACE2,
         relief="flat",
-        width=11,
+        width=ui.s(12),
     )
     style.map("Vertical.TScrollbar", background=[("active", BORDER_STRONG)])
 
@@ -2073,7 +2189,7 @@ def apply_theme(window):
         lightcolor=SURFACE2,
         darkcolor=SURFACE2,
         relief="flat",
-        width=9,
+        width=ui.s(10),
     )
     style.map("Sidebar.Vertical.TScrollbar", background=[("active", BORDER_STRONG)])
 
@@ -2085,7 +2201,7 @@ def apply_theme(window):
         bordercolor=SURFACE2,
         lightcolor=ACCENT,
         darkcolor=ACCENT,
-        thickness=4,
+        thickness=ui.s(4),
     )
     style.configure(
         "Header.Horizontal.TProgressbar",
@@ -2094,7 +2210,7 @@ def apply_theme(window):
         bordercolor=SURFACE,
         lightcolor=ACCENT,
         darkcolor=ACCENT,
-        thickness=3,
+        thickness=ui.s(3),
     )
 
     style.configure("TSeparator", background=BORDER)
@@ -2118,13 +2234,35 @@ def format_count(count):
     return f"{count:,}"
 
 
+def set_wraplength(label, wrap):
+    """Safely update a Tk label's wraplength without tripping on Tcl_Obj returns."""
+    wrap = max(0, int(wrap))
+    try:
+        current = int(float(str(label.cget("wraplength") or 0)))
+    except (TypeError, ValueError, tk.TclError):
+        current = -1
+    if current != wrap:
+        label.configure(wraplength=wrap)
+
+
 def center_over(dialog, parent, width, height=None):
+    """Size and center a dialog over parent while clamping strictly inside the monitor work area."""
+    ui = getattr(parent, "ui", None) or UiMetrics(1.0)
     parent.update_idletasks()
     dialog.update_idletasks()
-    w = max(width, dialog.winfo_reqwidth())
-    h = max(height or 0, dialog.winfo_reqheight())
-    x = parent.winfo_rootx() + max(0, (parent.winfo_width() - w) // 2)
-    y = parent.winfo_rooty() + max(0, (parent.winfo_height() - h) // 2)
+    wx, wy, ww, wh = get_monitor_work_area(parent)
+    margin_w = ui.s(32)
+    margin_h = ui.s(48)
+    max_w = max(ui.s(320), ww - margin_w)
+    max_h = max(ui.s(260), wh - margin_h)
+    target_w = ui.s(width)
+    target_h = ui.s(height) if height else 0
+    w = min(max(target_w, dialog.winfo_reqwidth()), max_w)
+    h = min(max(target_h, dialog.winfo_reqheight()), max_h)
+    x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+    y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+    x = max(wx, min(x, wx + max(0, ww - w)))
+    y = max(wy, min(y, wy + max(0, wh - h)))
     dialog.geometry(f"{w}x{h}+{x}+{y}")
 
 
@@ -2137,58 +2275,74 @@ class SignInDialog(tk.Toplevel):
 
     def __init__(self, parent):
         super().__init__(parent)
+        ui = getattr(parent, "ui", None) or UiMetrics(1.0)
+        self.ui = ui
         self.result = None
         self.title("Connect Internet Archive")
         self.configure(background=SURFACE)
-        self.resizable(False, False)
+        self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
 
-        body = tk.Frame(self, bg=SURFACE, padx=24, pady=20)
+        body = tk.Frame(self, bg=SURFACE, padx=ui.s(24), pady=ui.s(20))
         body.pack(fill="both", expand=True)
+
+        # Pack action buttons FIRST on bottom so they are never hidden on short TV screens.
+        actions = tk.Frame(body, bg=SURFACE)
+        actions.pack(side="bottom", fill="x", pady=(ui.s(14), 0))
+        ttk.Button(actions, text="Sign in", style="Primary.TButton", command=self._submit).pack(side="right")
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side="right", padx=(0, ui.s(8)))
 
         header = tk.Frame(body, bg=SURFACE)
         header.pack(fill="x")
-        tk.Label(header, text="●", bg=SURFACE, fg=INTERNET_ARCHIVE.accent, font=(FONT_FAMILY, 11)).pack(side="left", padx=(0, 8))
-        tk.Label(header, text="Connect Internet Archive", bg=SURFACE, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(side="left")
+        tk.Label(header, text="●", bg=SURFACE, fg=INTERNET_ARCHIVE.accent, font=ui.font(11)).pack(side="left", padx=(0, ui.s(8)))
+        tk.Label(header, text="Connect Internet Archive", bg=SURFACE, fg=TEXT, font=ui.font(13, "bold")).pack(side="left")
 
-        tk.Label(
+        self._wrap_labels = []
+        intro = tk.Label(
             body,
             text="Sign in to access restricted files on Internet Archive during this session.",
-            bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9), justify="left", wraplength=370,
-        ).pack(anchor="w", pady=(6, 16))
+            bg=SURFACE, fg=MUTED, font=ui.font(9), justify="left", anchor="w", wraplength=ui.s(390),
+        )
+        intro.pack(fill="x", anchor="w", pady=(ui.s(6), ui.s(14)))
+        self._wrap_labels.append(intro)
 
-        tk.Label(body, text="Email", bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        tk.Label(body, text="Email", bg=SURFACE, fg=MUTED, font=ui.font(9, "bold")).pack(anchor="w")
         self.email_var = tk.StringVar()
-        self.email_entry = ttk.Entry(body, textvariable=self.email_var, width=42)
-        self.email_entry.pack(fill="x", pady=(4, 12))
+        self.email_entry = ttk.Entry(body, textvariable=self.email_var, width=1)
+        self.email_entry.pack(fill="x", pady=(ui.s(4), ui.s(10)))
 
-        tk.Label(body, text="Password", bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        tk.Label(body, text="Password", bg=SURFACE, fg=MUTED, font=ui.font(9, "bold")).pack(anchor="w")
         self.password_var = tk.StringVar()
-        self.password_entry = ttk.Entry(body, textvariable=self.password_var, show="•", width=42)
-        self.password_entry.pack(fill="x", pady=(4, 8))
+        self.password_entry = ttk.Entry(body, textvariable=self.password_var, show="•", width=1)
+        self.password_entry.pack(fill="x", pady=(ui.s(4), ui.s(8)))
 
         self.show_pw = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             body, text="Show password", variable=self.show_pw, command=self._toggle_pw,
         ).pack(anchor="w")
 
-        tk.Label(
+        note = tk.Label(
             body,
             text="Sent only to archive.org over HTTPS and kept in memory until you disconnect or close Spine.",
-            bg=SURFACE, fg=SUBTLE, font=(FONT_FAMILY, 8), justify="left", wraplength=370,
-        ).pack(anchor="w", pady=(10, 18))
+            bg=SURFACE, fg=SUBTLE, font=ui.font(8), justify="left", anchor="w", wraplength=ui.s(390),
+        )
+        note.pack(fill="x", anchor="w", pady=(ui.s(10), 0))
+        self._wrap_labels.append(note)
 
-        actions = tk.Frame(body, bg=SURFACE)
-        actions.pack(fill="x")
-        ttk.Button(actions, text="Sign in", style="Primary.TButton", command=self._submit).pack(side="right")
-        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side="right", padx=(0, 8))
-
+        body.bind("<Configure>", self._on_body_configure)
         self.bind("<Return>", lambda _: self._submit())
         self.bind("<Escape>", lambda _: self.destroy())
-        center_over(self, parent, 420)
+        _, _, ww, wh = get_monitor_work_area(parent)
+        self.minsize(min(ui.s(360), ww - ui.s(32)), min(ui.s(280), wh - ui.s(48)))
+        center_over(self, parent, 440)
         apply_dark_titlebar(self, SURFACE)
         self.email_entry.focus_set()
+
+    def _on_body_configure(self, event):
+        wrap = max(self.ui.s(220), event.width - self.ui.s(48))
+        for lbl in self._wrap_labels:
+            set_wraplength(lbl, wrap)
 
     def _toggle_pw(self):
         self.password_entry.configure(show="" if self.show_pw.get() else "•")
@@ -2211,71 +2365,92 @@ class QBittorrentDialog(tk.Toplevel):
 
     def __init__(self, parent, *, initial_url="", initial_user="", connected=False, status_note=""):
         super().__init__(parent)
+        ui = getattr(parent, "ui", None) or UiMetrics(1.0)
+        self.ui = ui
         self.result = None
         self.title("Connect qBittorrent")
         self.configure(background=SURFACE)
-        self.resizable(False, False)
+        self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
 
-        body = tk.Frame(self, bg=SURFACE, padx=24, pady=20)
+        body = tk.Frame(self, bg=SURFACE, padx=ui.s(24), pady=ui.s(20))
         body.pack(fill="both", expand=True)
+
+        # Pack action buttons FIRST on bottom so they are never hidden on short TV screens.
+        actions = tk.Frame(body, bg=SURFACE)
+        actions.pack(side="bottom", fill="x", pady=(ui.s(14), 0))
+        if connected:
+            ttk.Button(actions, text="Disconnect", style="Subtle.TButton", command=self._disconnect).pack(side="left")
+        ttk.Button(actions, text="Connect", style="Primary.TButton", command=self._submit).pack(side="right")
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side="right", padx=(0, ui.s(8)))
 
         header = tk.Frame(body, bg=SURFACE)
         header.pack(fill="x")
-        tk.Label(header, text="●", bg=SURFACE, fg=MINERVA_ARCHIVE.accent, font=(FONT_FAMILY, 11)).pack(side="left", padx=(0, 8))
-        tk.Label(header, text="qBittorrent WebUI", bg=SURFACE, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(side="left")
+        tk.Label(header, text="●", bg=SURFACE, fg=MINERVA_ARCHIVE.accent, font=ui.font(11)).pack(side="left", padx=(0, ui.s(8)))
+        tk.Label(header, text="qBittorrent WebUI", bg=SURFACE, fg=TEXT, font=ui.font(13, "bold")).pack(side="left")
 
-        tk.Label(
+        self._wrap_labels = []
+        intro = tk.Label(
             body,
             text="Connect to qBittorrent for selective single-file downloads from Minerva Archive torrents.",
-            bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9), justify="left", wraplength=410,
-        ).pack(anchor="w", pady=(6, 14))
+            bg=SURFACE, fg=MUTED, font=ui.font(9), justify="left", anchor="w", wraplength=ui.s(430),
+        )
+        intro.pack(fill="x", anchor="w", pady=(ui.s(6), ui.s(12)))
+        self._wrap_labels.append((intro, 48))
 
         if status_note:
-            tk.Label(
+            note_lbl = tk.Label(
                 body, text=status_note, bg=SURFACE2, fg=MUTED,
-                font=(FONT_FAMILY, 9), padx=10, pady=6, anchor="w", justify="left", wraplength=390,
-            ).pack(fill="x", pady=(0, 12))
+                font=ui.font(9), padx=ui.s(10), pady=ui.s(6), anchor="w", justify="left", wraplength=ui.s(410),
+            )
+            note_lbl.pack(fill="x", pady=(0, ui.s(10)))
+            self._wrap_labels.append((note_lbl, 68))
 
-        tk.Label(body, text="WebUI URL", bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        tk.Label(body, text="WebUI URL", bg=SURFACE, fg=MUTED, font=ui.font(9, "bold")).pack(anchor="w")
         self.url_var = tk.StringVar(value=initial_url or "http://127.0.0.1:8080")
-        self.url_entry = ttk.Entry(body, textvariable=self.url_var, width=46)
-        self.url_entry.pack(fill="x", pady=(4, 10))
+        self.url_entry = ttk.Entry(body, textvariable=self.url_var, width=1)
+        self.url_entry.pack(fill="x", pady=(ui.s(4), ui.s(10)))
 
-        tk.Label(body, text="Username (optional if localhost bypass is enabled)", bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        tk.Label(
+            body, text="Username (optional if localhost bypass is enabled)",
+            bg=SURFACE, fg=MUTED, font=ui.font(9, "bold"), anchor="w", justify="left", wraplength=ui.s(430),
+        ).pack(fill="x", anchor="w")
         self.user_var = tk.StringVar(value=initial_user)
-        ttk.Entry(body, textvariable=self.user_var, width=46).pack(fill="x", pady=(4, 10))
+        ttk.Entry(body, textvariable=self.user_var, width=1).pack(fill="x", pady=(ui.s(4), ui.s(10)))
 
-        tk.Label(body, text="Password (kept in memory only)", bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9, "bold")).pack(anchor="w")
+        tk.Label(body, text="Password (kept in memory only)", bg=SURFACE, fg=MUTED, font=ui.font(9, "bold")).pack(anchor="w")
         self.pw_var = tk.StringVar()
-        self.pw_entry = ttk.Entry(body, textvariable=self.pw_var, show="•", width=46)
-        self.pw_entry.pack(fill="x", pady=(4, 6))
+        self.pw_entry = ttk.Entry(body, textvariable=self.pw_var, show="•", width=1)
+        self.pw_entry.pack(fill="x", pady=(ui.s(4), ui.s(6)))
 
         self.show_pw = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             body, text="Show password", variable=self.show_pw, command=self._toggle_pw,
         ).pack(anchor="w")
 
-        tk.Label(
+        tip = tk.Label(
             body,
             text="Safety tip: Torrents share your IP with peers. In qBittorrent → Tools → Options → Advanced, "
                  "bind 'Network interface' to your VPN adapter. Spine will check this setting automatically.",
-            bg=SURFACE, fg=SUBTLE, font=(FONT_FAMILY, 8), justify="left", wraplength=410,
-        ).pack(anchor="w", pady=(10, 16))
+            bg=SURFACE, fg=SUBTLE, font=ui.font(8), justify="left", anchor="w", wraplength=ui.s(430),
+        )
+        tip.pack(fill="x", anchor="w", pady=(ui.s(10), 0))
+        self._wrap_labels.append((tip, 48))
 
-        actions = tk.Frame(body, bg=SURFACE)
-        actions.pack(fill="x")
-        if connected:
-            ttk.Button(actions, text="Disconnect", style="Subtle.TButton", command=self._disconnect).pack(side="left")
-        ttk.Button(actions, text="Connect", style="Primary.TButton", command=self._submit).pack(side="right")
-        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side="right", padx=(0, 8))
-
+        body.bind("<Configure>", self._on_body_configure)
         self.bind("<Return>", lambda _: self._submit())
         self.bind("<Escape>", lambda _: self.destroy())
-        center_over(self, parent, 460)
+        _, _, ww, wh = get_monitor_work_area(parent)
+        self.minsize(min(ui.s(380), ww - ui.s(32)), min(ui.s(320), wh - ui.s(48)))
+        center_over(self, parent, 480)
         apply_dark_titlebar(self, SURFACE)
         self.url_entry.focus_set()
+
+    def _on_body_configure(self, event):
+        for lbl, inset in self._wrap_labels:
+            wrap = max(self.ui.s(220), event.width - self.ui.s(inset))
+            set_wraplength(lbl, wrap)
 
     def _toggle_pw(self):
         self.pw_entry.configure(show="" if self.show_pw.get() else "•")
@@ -2301,48 +2476,50 @@ class NavItem(tk.Frame):
     """Clickable flat navigation row with optional accent stripe, dot, and count badge."""
 
     def __init__(self, parent, label, *, command, dot_color=None, count_text="",
-                 accent_color=ACCENT, bg=SIDEBAR_BG, compact=False, warning=False):
+                 accent_color=ACCENT, bg=SIDEBAR_BG, compact=False, warning=False, ui=None):
         super().__init__(parent, bg=bg, cursor="hand2")
+        ui = ui or UiMetrics(1.0)
         self.command = command
         self.base_bg = bg
         self.accent_color = accent_color
         self.selected = False
         self.hovered = False
 
-        self.indicator = tk.Frame(self, width=3, bg=bg)
+        self.indicator = tk.Frame(self, width=ui.s(3), bg=bg)
         self.indicator.pack(side="left", fill="y")
 
-        pady = 5 if compact else 7
-        self.inner = tk.Frame(self, bg=bg, padx=10, pady=pady)
+        pady = ui.s(5 if compact else 7)
+        self.inner = tk.Frame(self, bg=bg, padx=ui.s(10), pady=pady)
         self.inner.pack(side="left", fill="both", expand=True)
 
         self.dot = None
         if dot_color:
             self.dot = tk.Label(
                 self.inner, text="●", bg=bg, fg=dot_color,
-                font=(FONT_FAMILY, 8 if compact else 9),
+                font=ui.font(8 if compact else 9),
             )
-            self.dot.pack(side="left", padx=(0, 7))
+            self.dot.pack(side="left", padx=(0, ui.s(7)))
 
-        self.label_widget = tk.Label(
-            self.inner, text=label, bg=bg, fg=MUTED if compact else TEXT,
-            font=(FONT_FAMILY, 9 if compact else 10), anchor="w",
+        # Pack right-side badges BEFORE the expanding label so counts never clip off-screen.
+        self.count_widget = tk.Label(
+            self.inner, text=count_text, bg=bg, fg=SUBTLE,
+            font=ui.font(8),
         )
-        self.label_widget.pack(side="left", fill="x", expand=True)
+        self.count_widget.pack(side="right", padx=(ui.s(6), 0))
 
         self.warn_widget = None
         if warning:
             self.warn_widget = tk.Label(
                 self.inner, text="!", bg=bg, fg=WARNING,
-                font=(FONT_FAMILY, 8, "bold"),
+                font=ui.font(8, "bold"),
             )
-            self.warn_widget.pack(side="right", padx=(4, 0))
+            self.warn_widget.pack(side="right", padx=(ui.s(4), 0))
 
-        self.count_widget = tk.Label(
-            self.inner, text=count_text, bg=bg, fg=SUBTLE,
-            font=(FONT_FAMILY, 8),
+        self.label_widget = tk.Label(
+            self.inner, text=label, bg=bg, fg=MUTED if compact else TEXT,
+            font=ui.font(9 if compact else 10), anchor="w",
         )
-        self.count_widget.pack(side="right", padx=(6, 0))
+        self.label_widget.pack(side="left", fill="x", expand=True)
 
         self._bind_tree(self)
 
@@ -2409,10 +2586,19 @@ PAGE = 500
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        apply_theme(self)
+        self.ui = UiMetrics(compute_ui_scale(self))
+        apply_theme(self, self.ui)
         self.title(APP_NAME)
-        self.geometry("1220x740")
-        self.minsize(880, 540)
+        wx, wy, ww, wh = get_monitor_work_area(self)
+        win_w = min(int(ww * 0.92), self.ui.s(1220))
+        win_h = min(int(wh * 0.90), self.ui.s(740))
+        win_x = wx + max(0, (ww - win_w) // 2)
+        win_y = wy + max(0, (wh - win_h) // 2)
+        self.geometry(f"{win_w}x{win_h}+{win_x}+{win_y}")
+        self.minsize(
+            min(int(ww * 0.85), self.ui.s(760)),
+            min(int(wh * 0.85), self.ui.s(480)),
+        )
         try:
             self._app_icon = build_app_icon(self)
             self.iconphoto(True, self._app_icon)
@@ -2451,6 +2637,12 @@ class App(tk.Tk):
         self.owned_names = set()
         self.filter_available_only = False
         self.filter_hide_owned = False
+        self._header_stacked = None
+        self._toolbar_stacked = None
+        self._bottom_stacked = None
+        self._meta_stacked = None
+        self._last_tree_fit = None
+        self._empty_visible = False
 
         # StringVars
         self.search = tk.StringVar()
@@ -2475,6 +2667,11 @@ class App(tk.Tk):
         self._build_layout()
         self._bind_shortcuts()
 
+        self.sync_status.trace_add("write", lambda *_: self.after_idle(self._reflow_meta))
+        self.download_status.trace_add("write", lambda *_: self.after_idle(self._reflow_bottom))
+        self.account_status.trace_add("write", lambda *_: self.after_idle(self._reflow_header))
+        self.qbit_status.trace_add("write", lambda *_: self.after_idle(self._reflow_header))
+
         self.enable_download()
         self.update_downloads_badge()
         self.update_library_label()
@@ -2496,91 +2693,70 @@ class App(tk.Tk):
 
         body = tk.Frame(self, bg=BG)
         body.pack(fill="both", expand=True)
+        self._body_frame = body
 
         self._build_sidebar(body)
         tk.Frame(body, width=1, bg=BORDER).pack(side="left", fill="y")
         self._build_workspace(body)
+        body.bind("<Configure>", self._on_body_configure)
+
+    def _on_body_configure(self, event):
+        if event.width <= 1:
+            return
+        ui = self.ui
+        target = min(ui.s(256), max(ui.s(180), int(event.width * 0.25)))
+        current = int(float(str(self.sidebar.cget("width") or 0)))
+        if abs(current - target) >= ui.s(4):
+            self.sidebar.configure(width=target)
 
     def _build_sidebar(self, parent):
-        sidebar = tk.Frame(parent, width=256, bg=SIDEBAR_BG)
+        ui = self.ui
+        sidebar = tk.Frame(parent, width=ui.s(256), bg=SIDEBAR_BG)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
+        self.sidebar = sidebar
 
         # Brand header
-        brand = tk.Frame(sidebar, bg=SIDEBAR_BG, padx=18, pady=18)
+        brand = tk.Frame(sidebar, bg=SIDEBAR_BG, padx=ui.s(16), pady=ui.s(14))
         brand.pack(fill="x")
         wordmark = tk.Frame(brand, bg=SIDEBAR_BG)
         wordmark.pack(anchor="w")
-        tk.Label(wordmark, text="Spine", bg=SIDEBAR_BG, fg=ACCENT, font=(FONT_FAMILY, 18, "bold")).pack(side="left")
-        tk.Label(wordmark, text=" ROM", bg=SIDEBAR_BG, fg=TEXT, font=(FONT_FAMILY, 18, "bold")).pack(side="left")
+        tk.Label(wordmark, text="Spine", bg=SIDEBAR_BG, fg=ACCENT, font=ui.font(17, "bold")).pack(side="left")
+        tk.Label(wordmark, text=" ROM", bg=SIDEBAR_BG, fg=TEXT, font=ui.font(17, "bold")).pack(side="left")
         tk.Label(
             brand, text="DOWNLOADER", bg=SIDEBAR_BG, fg=SUBTLE,
-            font=(FONT_FAMILY, 8, "bold"),
-        ).pack(anchor="w", pady=(1, 0))
+            font=ui.font(8, "bold"),
+        ).pack(anchor="w", pady=(ui.s(1), 0))
 
-        # Sources section
-        tk.Label(
-            sidebar, text="SOURCES", bg=SIDEBAR_BG, fg=SUBTLE,
-            font=(FONT_FAMILY, 8, "bold"), padx=18,
-        ).pack(anchor="w", pady=(4, 6))
-
-        sources_box = tk.Frame(sidebar, bg=SIDEBAR_BG)
-        sources_box.pack(fill="x")
-
-        all_item = NavItem(
-            sources_box, "All Sources",
-            command=lambda: self.select_source(ALL_SOURCES),
-            dot_color=ACCENT, accent_color=ACCENT,
-        )
-        all_item.pack(fill="x")
-        self.source_nav_items[ALL_SOURCES] = all_item
-
-        for provider in SOURCES:
-            item = NavItem(
-                sources_box, provider.name,
-                command=lambda sid=provider.id: self.select_source(sid),
-                dot_color=provider.accent, accent_color=provider.accent,
-            )
-            item.pack(fill="x")
-            self.source_nav_items[provider.id] = item
-
-        tk.Frame(sidebar, height=1, bg=BORDER).pack(fill="x", padx=14, pady=(12, 10))
-
-        # Pinned footer utilities (packed BEFORE expandable category list so it never clips)
-        footer = tk.Frame(sidebar, bg=SIDEBAR_BG, padx=14, pady=0)
-        footer.pack(side="bottom", fill="x", pady=(10, 14))
-        tk.Frame(sidebar, height=1, bg=BORDER).pack(side="bottom", fill="x", padx=14, pady=(8, 0))
+        # Pinned footer utilities (packed BEFORE scrollable nav so it never clips)
+        footer = tk.Frame(sidebar, bg=SIDEBAR_BG, padx=ui.s(14), pady=0)
+        footer.pack(side="bottom", fill="x", pady=(ui.s(8), ui.s(12)))
+        tk.Frame(sidebar, height=1, bg=BORDER).pack(side="bottom", fill="x", padx=ui.s(14), pady=(ui.s(6), 0))
 
         # ROM Library card button
         self.lib_card = tk.Frame(footer, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER, cursor="hand2")
-        self.lib_card.pack(fill="x", pady=(0, 8))
-        lib_inner = tk.Frame(self.lib_card, bg=SURFACE, padx=10, pady=8)
+        self.lib_card.pack(fill="x", pady=(0, ui.s(8)))
+        lib_inner = tk.Frame(self.lib_card, bg=SURFACE, padx=ui.s(10), pady=ui.s(7))
         lib_inner.pack(fill="x")
         lib_top = tk.Frame(lib_inner, bg=SURFACE)
         lib_top.pack(fill="x")
-        self.lib_dot = tk.Label(lib_top, text="●", bg=SURFACE, fg=SUBTLE, font=(FONT_FAMILY, 8))
-        self.lib_dot.pack(side="left", padx=(0, 6))
-        tk.Label(lib_top, text="ROM LIBRARY", bg=SURFACE, fg=SUBTLE, font=(FONT_FAMILY, 8, "bold")).pack(side="left")
+        self.lib_dot = tk.Label(lib_top, text="●", bg=SURFACE, fg=SUBTLE, font=ui.font(8))
+        self.lib_dot.pack(side="left", padx=(0, ui.s(6)))
+        tk.Label(lib_top, text="ROM LIBRARY", bg=SURFACE, fg=SUBTLE, font=ui.font(8, "bold")).pack(side="left")
         self.lib_path_label = tk.Label(
             lib_inner, textvariable=self.library_short, bg=SURFACE, fg=TEXT,
-            font=(FONT_FAMILY, 9), anchor="w",
+            font=ui.font(9), anchor="w",
         )
-        self.lib_path_label.pack(fill="x", pady=(3, 0))
+        self.lib_path_label.pack(fill="x", pady=(ui.s(3), 0))
         self._bind_card_click(self.lib_card, self.choose_library)
 
         self.catalog_btn = ttk.Button(footer, text="Catalog details…", style="TButton", command=self.show_catalog)
         self.catalog_btn.pack(fill="x")
 
-        # Categories section header
-        self.cat_heading_label = tk.Label(
-            sidebar, text="CATEGORIES", bg=SIDEBAR_BG, fg=SUBTLE,
-            font=(FONT_FAMILY, 8, "bold"), padx=18,
-        )
-        self.cat_heading_label.pack(anchor="w", pady=(0, 6))
-
-        # Scrollable categories list
+        # Scrollable navigation container (holds Sources + Categories so nothing ever crushes on short screens)
         cat_container = tk.Frame(sidebar, bg=SIDEBAR_BG)
         cat_container.pack(fill="both", expand=True)
+        self.cat_container = cat_container
 
         self.cat_canvas = tk.Canvas(
             cat_container, bg=SIDEBAR_BG, highlightthickness=0, bd=0,
@@ -2589,17 +2765,54 @@ class App(tk.Tk):
             cat_container, orient="vertical", command=self.cat_canvas.yview,
             style="Sidebar.Vertical.TScrollbar",
         )
-        self.cat_list = tk.Frame(self.cat_canvas, bg=SIDEBAR_BG)
-        self.cat_window_id = self.cat_canvas.create_window((0, 0), window=self.cat_list, anchor="nw")
+        nav_body = tk.Frame(self.cat_canvas, bg=SIDEBAR_BG)
+        self.cat_window_id = self.cat_canvas.create_window((0, 0), window=nav_body, anchor="nw")
         self.cat_canvas.configure(yscrollcommand=self.cat_scroll.set)
 
         self.cat_scroll.pack(side="right", fill="y")
         self.cat_canvas.pack(side="left", fill="both", expand=True)
 
-        self.cat_list.bind("<Configure>", self._on_cat_list_configure)
+        # Sources section
+        tk.Label(
+            nav_body, text="SOURCES", bg=SIDEBAR_BG, fg=SUBTLE,
+            font=ui.font(8, "bold"), padx=ui.s(16),
+        ).pack(anchor="w", pady=(ui.s(2), ui.s(4)))
+
+        sources_box = tk.Frame(nav_body, bg=SIDEBAR_BG)
+        sources_box.pack(fill="x")
+
+        all_item = NavItem(
+            sources_box, "All Sources",
+            command=lambda: self.select_source(ALL_SOURCES),
+            dot_color=ACCENT, accent_color=ACCENT, ui=ui,
+        )
+        all_item.pack(fill="x")
+        self.source_nav_items[ALL_SOURCES] = all_item
+
+        for provider in SOURCES:
+            item = NavItem(
+                sources_box, provider.name,
+                command=lambda sid=provider.id: self.select_source(sid),
+                dot_color=provider.accent, accent_color=provider.accent, ui=ui,
+            )
+            item.pack(fill="x")
+            self.source_nav_items[provider.id] = item
+
+        tk.Frame(nav_body, height=1, bg=BORDER).pack(fill="x", padx=ui.s(14), pady=(ui.s(10), ui.s(8)))
+
+        # Categories section header + dynamic list
+        self.cat_heading_label = tk.Label(
+            nav_body, text="CATEGORIES", bg=SIDEBAR_BG, fg=SUBTLE,
+            font=ui.font(8, "bold"), padx=ui.s(16),
+        )
+        self.cat_heading_label.pack(anchor="w", pady=(0, ui.s(4)))
+
+        self.cat_list = tk.Frame(nav_body, bg=SIDEBAR_BG)
+        self.cat_list.pack(fill="x")
+
+        nav_body.bind("<Configure>", self._on_cat_list_configure)
         self.cat_canvas.bind("<Configure>", self._on_cat_canvas_configure)
-        self.cat_canvas.bind("<Enter>", lambda _: self._bind_sidebar_wheel(True))
-        self.cat_canvas.bind("<Leave>", lambda _: self._bind_sidebar_wheel(False))
+        self.bind("<MouseWheel>", self._on_sidebar_wheel)
 
     def _bind_card_click(self, card, command):
         def enter(_):
@@ -2620,17 +2833,24 @@ class App(tk.Tk):
     def _on_cat_canvas_configure(self, event):
         self.cat_canvas.itemconfigure(self.cat_window_id, width=event.width)
 
-    def _bind_sidebar_wheel(self, active):
-        if active:
-            self.bind_all("<MouseWheel>", self._on_sidebar_wheel)
-        else:
-            self.unbind_all("<MouseWheel>")
+    def _widget_inside(self, widget, ancestor):
+        while widget is not None:
+            if widget is ancestor:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
 
     def _on_sidebar_wheel(self, event):
-        if self.cat_canvas.yview() != (0.0, 1.0):
-            self.cat_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        if self.cat_canvas.yview() == (0.0, 1.0):
+            return
+        target = self.winfo_containing(event.x_root, event.y_root)
+        if target is not None and self._widget_inside(target, self.cat_container):
+            steps = int(-1 * (event.delta / 120)) or (-1 if event.delta > 0 else 1)
+            self.cat_canvas.yview_scroll(steps, "units")
+            return "break"
 
     def _build_workspace(self, parent):
+        ui = self.ui
         main = tk.Frame(parent, bg=BG)
         main.pack(side="left", fill="both", expand=True)
 
@@ -2638,41 +2858,50 @@ class App(tk.Tk):
         header_wrap = tk.Frame(main, bg=SURFACE)
         header_wrap.pack(fill="x")
 
-        header = tk.Frame(header_wrap, bg=SURFACE, padx=24, pady=15)
+        header = tk.Frame(header_wrap, bg=SURFACE, padx=ui.s(22), pady=ui.s(13))
         header.pack(fill="x")
+        header.columnconfigure(0, weight=1)
+        header.columnconfigure(1, weight=0)
+        self.header_frame = header
 
         header_left = tk.Frame(header, bg=SURFACE)
-        header_left.pack(side="left", fill="x", expand=True)
+        self.header_left = header_left
 
         title_row = tk.Frame(header_left, bg=SURFACE)
-        title_row.pack(anchor="w")
-        self.header_dot = tk.Label(title_row, text="●", bg=SURFACE, fg=ACCENT, font=(FONT_FAMILY, 11))
-        self.header_dot.pack(side="left", padx=(0, 8))
-        tk.Label(
+        title_row.pack(anchor="w", fill="x")
+        self.header_dot = tk.Label(title_row, text="●", bg=SURFACE, fg=ACCENT, font=ui.font(11))
+        self.header_dot.pack(side="left", padx=(0, ui.s(8)))
+        self.header_title_label = tk.Label(
             title_row, textvariable=self.header_title, bg=SURFACE, fg=TEXT,
-            font=(FONT_FAMILY, 15, "bold"),
-        ).pack(side="left")
-        tk.Label(
+            font=ui.font(15, "bold"), anchor="w", justify="left",
+        )
+        self.header_title_label.pack(side="left", fill="x", expand=True)
+        self.header_subtitle_label = tk.Label(
             header_left, textvariable=self.header_subtitle, bg=SURFACE, fg=MUTED,
-            font=(FONT_FAMILY, 9),
-        ).pack(anchor="w", pady=(2, 0))
+            font=ui.font(9), anchor="w", justify="left", wraplength=ui.s(460),
+        )
+        self.header_subtitle_label.pack(anchor="w", fill="x", pady=(ui.s(2), 0))
 
         header_right = tk.Frame(header, bg=SURFACE)
-        header_right.pack(side="right", padx=(12, 0))
+        self.header_right = header_right
+
+        # Pack Refresh FIRST on right so it never clips; source controls sit cleanly to its left.
+        self.refresh = ttk.Button(header_right, text="Refresh all", command=self.reload)
+        self.refresh.pack(side="right")
 
         # Source-specific Auth container (shown only when Internet Archive is relevant)
         self.auth_frame = tk.Frame(header_right, bg=SURFACE)
-        self.auth_dot = tk.Label(self.auth_frame, text="●", bg=SURFACE, fg=SUBTLE, font=(FONT_FAMILY, 8))
-        self.auth_dot.pack(side="left", padx=(0, 5))
+        self.auth_dot = tk.Label(self.auth_frame, text="●", bg=SURFACE, fg=SUBTLE, font=ui.font(8))
+        self.auth_dot.pack(side="left", padx=(0, ui.s(5)))
         tk.Label(
             self.auth_frame, textvariable=self.account_status, bg=SURFACE, fg=MUTED,
-            font=(FONT_FAMILY, 9),
-        ).pack(side="left", padx=(0, 10))
+            font=ui.font(9),
+        ).pack(side="left", padx=(0, ui.s(10)))
         self.account_button = ttk.Button(
             self.auth_frame, text="Sign in…", style="TButton",
             command=self.toggle_archive_account,
         )
-        self.account_button.pack(side="left", padx=(0, 10))
+        self.account_button.pack(side="left", padx=(0, ui.s(10)))
 
         # Source-specific companion keys toggle (shown only for NoPayStation)
         self.keys_frame = tk.Frame(header_right, bg=SURFACE)
@@ -2681,24 +2910,25 @@ class App(tk.Tk):
             text="Save .rap / .zrif keys",
             variable=self.save_nps_keys,
             command=self._toggle_nps_keys,
-        ).pack(side="left", padx=(0, 12))
+        ).pack(side="left", padx=(0, ui.s(12)))
 
         # Source-specific qBittorrent connection & VPN status (shown only for torrent sources)
         self.qbit_frame = tk.Frame(header_right, bg=SURFACE)
-        self.qbit_dot = tk.Label(self.qbit_frame, text="●", bg=SURFACE, fg=SUBTLE, font=(FONT_FAMILY, 8))
-        self.qbit_dot.pack(side="left", padx=(0, 5))
+        self.qbit_dot = tk.Label(self.qbit_frame, text="●", bg=SURFACE, fg=SUBTLE, font=ui.font(8))
+        self.qbit_dot.pack(side="left", padx=(0, ui.s(5)))
         tk.Label(
             self.qbit_frame, textvariable=self.qbit_status, bg=SURFACE, fg=MUTED,
-            font=(FONT_FAMILY, 9),
-        ).pack(side="left", padx=(0, 10))
+            font=ui.font(9),
+        ).pack(side="left", padx=(0, ui.s(10)))
         self.qbit_button = ttk.Button(
             self.qbit_frame, text="qBittorrent", style="TButton",
             command=self.configure_qbit,
         )
-        self.qbit_button.pack(side="left", padx=(0, 10))
+        self.qbit_button.pack(side="left", padx=(0, ui.s(10)))
 
-        self.refresh = ttk.Button(header_right, text="Refresh all", command=self.reload)
-        self.refresh.pack(side="right")
+        header_left.grid(row=0, column=0, sticky="ew")
+        header_right.grid(row=0, column=1, sticky="e", padx=(ui.s(12), 0))
+        header.bind("<Configure>", lambda _: self._reflow_header())
 
         # Slim header progress bar (hidden unless refreshing)
         self.sync_bar = ttk.Progressbar(
@@ -2707,44 +2937,48 @@ class App(tk.Tk):
         tk.Frame(header_wrap, height=1, bg=BORDER).pack(fill="x", side="bottom")
 
         # Content container
-        content = tk.Frame(main, bg=BG, padx=24, pady=14)
+        content = tk.Frame(main, bg=BG, padx=ui.s(22), pady=ui.s(12))
         content.pack(fill="both", expand=True)
 
-        # Search + filter strip
+        # Search + filter strip (responsive: wraps chips onto a second line on narrow viewports)
         toolbar = tk.Frame(content, bg=BG)
-        toolbar.pack(fill="x", pady=(0, 10))
+        toolbar.pack(fill="x", pady=(0, ui.s(10)))
+        toolbar.columnconfigure(0, weight=1)
+        toolbar.columnconfigure(1, weight=0)
+        self.toolbar_frame = toolbar
 
         self.search_box = tk.Frame(toolbar, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-        self.search_box.pack(side="left", fill="x", expand=True)
 
         tk.Label(
             self.search_box, text="⌕", bg=SURFACE, fg=SUBTLE,
-            font=(FONT_FAMILY, 13), padx=10,
+            font=ui.font(13), padx=ui.s(10),
         ).pack(side="left")
-
-        entry_stack = tk.Frame(self.search_box, bg=SURFACE)
-        entry_stack.pack(side="left", fill="x", expand=True)
-
-        self.search_entry = tk.Entry(
-            entry_stack, textvariable=self.search, bg=SURFACE, fg=TEXT,
-            insertbackground=TEXT, selectbackground=ACCENT, selectforeground="#FFFFFF",
-            relief="flat", bd=0, font=(FONT_FAMILY, 10),
-        )
-        self.search_entry.pack(fill="x", pady=8)
-        self.search_placeholder = tk.Label(
-            entry_stack, text="Search filename, region, or collection… (Ctrl+F)",
-            bg=SURFACE, fg=SUBTLE, font=(FONT_FAMILY, 10), cursor="xterm",
-        )
-        self.search_placeholder.place(x=0, rely=0.5, anchor="w")
-        self.search_placeholder.bind("<Button-1>", lambda _: self.search_entry.focus_set())
 
         self.clear_search_btn = tk.Label(
             self.search_box, text="✕", bg=SURFACE, fg=MUTED,
-            font=(FONT_FAMILY, 9, "bold"), padx=10, cursor="hand2",
+            font=ui.font(9, "bold"), padx=ui.s(10), cursor="hand2",
         )
         self.clear_search_btn.bind("<Button-1>", lambda _: self.clear_search())
         self.clear_search_btn.bind("<Enter>", lambda _: self.clear_search_btn.configure(fg=TEXT))
         self.clear_search_btn.bind("<Leave>", lambda _: self.clear_search_btn.configure(fg=MUTED))
+
+        entry_stack = tk.Frame(self.search_box, bg=SURFACE)
+        entry_stack.pack(side="left", fill="x", expand=True)
+        self.entry_stack = entry_stack
+
+        # Explicit width=1 keeps Tk's default 20-char minimum from forcing toolbar overflow.
+        self.search_entry = tk.Entry(
+            entry_stack, textvariable=self.search, width=1, bg=SURFACE, fg=TEXT,
+            insertbackground=TEXT, selectbackground=ACCENT, selectforeground="#FFFFFF",
+            relief="flat", bd=0, font=ui.font(10),
+        )
+        self.search_entry.pack(fill="x", pady=ui.s(8))
+        self.search_placeholder = tk.Label(
+            entry_stack, text="Search filename, region, or collection… (Ctrl+F)",
+            bg=SURFACE, fg=SUBTLE, font=ui.font(10), cursor="xterm", anchor="w",
+        )
+        self.search_placeholder.place(x=0, rely=0.5, anchor="w")
+        self.search_placeholder.bind("<Button-1>", lambda _: self.search_entry.focus_set())
 
         self.search_entry.bind("<FocusIn>", lambda _: self.search_box.configure(highlightbackground=ACCENT))
         self.search_entry.bind("<FocusOut>", lambda _: self.search_box.configure(highlightbackground=BORDER))
@@ -2752,7 +2986,7 @@ class App(tk.Tk):
 
         # Quick filter toggle chips
         chips = tk.Frame(toolbar, bg=BG)
-        chips.pack(side="left", padx=(10, 0))
+        self.chips_frame = chips
         self.chip_available = ttk.Button(
             chips, text="Downloadable only", style="Subtle.TButton",
             command=self.toggle_available_filter,
@@ -2762,11 +2996,39 @@ class App(tk.Tk):
             chips, text="Hide in library", style="Subtle.TButton",
             command=self.toggle_unowned_filter,
         )
-        self.chip_unowned.pack(side="left", padx=(6, 0))
+        self.chip_unowned.pack(side="left", padx=(ui.s(6), 0))
+
+        self.search_box.grid(row=0, column=0, sticky="ew")
+        chips.grid(row=0, column=1, sticky="e", padx=(ui.s(10), 0))
+        toolbar.bind("<Configure>", lambda _: self._reflow_toolbar())
+
+        # Pack table footer BEFORE expandable table card so it never clips on short screens
+        meta_row = tk.Frame(content, bg=BG)
+        meta_row.pack(side="bottom", fill="x", pady=(ui.s(8), 0))
+        meta_row.columnconfigure(0, weight=1)
+        meta_row.columnconfigure(1, weight=0)
+        meta_row.columnconfigure(2, weight=0)
+        self.meta_row = meta_row
+
+        self.status_label = tk.Label(
+            meta_row, textvariable=self.status, bg=BG, fg=MUTED,
+            font=ui.font(9), anchor="w", justify="left",
+        )
+        self.status_label.grid(row=0, column=0, sticky="w")
+        self.more_button = ttk.Button(
+            meta_row, text=f"Show {PAGE} more", style="Subtle.TButton", command=self.show_more,
+        )
+        self.sync_status_label = tk.Label(
+            meta_row, textvariable=self.sync_status, bg=BG, fg=SUBTLE,
+            font=ui.font(9), anchor="e", justify="right",
+        )
+        self.sync_status_label.grid(row=0, column=2, sticky="e", padx=(ui.s(10), 0))
+        meta_row.bind("<Configure>", lambda _: self._reflow_meta())
 
         # Table card
         table_card = tk.Frame(content, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
         table_card.pack(fill="both", expand=True)
+        self.table_card = table_card
 
         self.tree = ttk.Treeview(
             table_card,
@@ -2776,7 +3038,13 @@ class App(tk.Tk):
         )
         for col, label, width, anchor in COLUMNS:
             self.tree.heading(col, text=label, anchor=anchor, command=lambda col=col: self.sort_by(col))
-            self.tree.column(col, width=width, minwidth=70, anchor=anchor, stretch=col in {"file", "collection"})
+            self.tree.column(
+                col,
+                width=ui.s(width),
+                minwidth=ui.s(64),
+                anchor=anchor,
+                stretch=col in {"file", "collection"},
+            )
         self.show_sort()
 
         # Zebra background tags & semantic foreground tags
@@ -2798,76 +3066,221 @@ class App(tk.Tk):
         self.tree.bind("<<TreeviewSelect>>", lambda _: self.enable_download())
         self.tree.bind("<Double-1>", self._on_row_double_click)
         self.tree.bind("<Button-3>", self._on_row_right_click)
+        self.tree.bind("<Configure>", lambda _: self._fit_tree_columns())
 
-        # Empty-state overlay inside table_card
-        self.empty_frame = tk.Frame(table_card, bg=SURFACE)
+        # Empty-state overlay inside table_card (positioned strictly below heading row)
+        self.empty_frame = tk.Frame(table_card, bg=SURFACE, padx=ui.s(16), pady=ui.s(12))
         self.empty_title = tk.Label(
-            self.empty_frame, text="", bg=SURFACE, fg=TEXT, font=(FONT_FAMILY, 12, "bold"),
+            self.empty_frame, text="", bg=SURFACE, fg=TEXT, font=ui.font(12, "bold"),
+            wraplength=ui.s(420), justify="center",
         )
-        self.empty_title.pack(pady=(0, 4))
+        self.empty_title.pack(pady=(0, ui.s(4)))
         self.empty_desc = tk.Label(
-            self.empty_frame, text="", bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9),
-            wraplength=420, justify="center",
+            self.empty_frame, text="", bg=SURFACE, fg=MUTED, font=ui.font(9),
+            wraplength=ui.s(420), justify="center",
         )
-        self.empty_desc.pack(pady=(0, 12))
+        self.empty_desc.pack(pady=(0, ui.s(12)))
         self.empty_action = ttk.Button(self.empty_frame, text="", command=lambda: None)
+        table_card.bind("<Configure>", lambda _: self._position_empty_state())
 
         # Context menu for table rows
         self.row_menu = tk.Menu(
             self, tearoff=0, bg=SURFACE2, fg=TEXT,
             activebackground=ACCENT, activeforeground="#FFFFFF",
-            bd=1, relief="solid", font=(FONT_FAMILY, 9),
+            bd=1, relief="solid", font=ui.font(9),
         )
 
-        # Table footer strip (match count + show more + sync status)
-        meta_row = tk.Frame(content, bg=BG)
-        meta_row.pack(fill="x", pady=(8, 0))
-        tk.Label(
-            meta_row, textvariable=self.status, bg=BG, fg=MUTED, font=(FONT_FAMILY, 9),
-        ).pack(side="left")
-        self.more_button = ttk.Button(
-            meta_row, text=f"Show {PAGE} more", style="Subtle.TButton", command=self.show_more,
-        )
-        tk.Label(
-            meta_row, textvariable=self.sync_status, bg=BG, fg=SUBTLE,
-            font=(FONT_FAMILY, 9),
-        ).pack(side="right")
+    def _reflow_header(self):
+        if not self.winfo_exists():
+            return
+        ui = self.ui
+        avail = self.header_frame.winfo_width() - 2 * ui.s(22)
+        if avail <= 0:
+            return
+        right_w = self.header_right.winfo_reqwidth()
+        stacked = avail < (right_w + ui.s(260))
+        if stacked != self._header_stacked:
+            self._header_stacked = stacked
+            if stacked:
+                self.header_left.grid(row=0, column=0, columnspan=2, sticky="ew")
+                self.header_right.grid(row=1, column=0, columnspan=2, sticky="w", padx=0, pady=(ui.s(8), 0))
+            else:
+                self.header_left.grid(row=0, column=0, columnspan=1, sticky="ew")
+                self.header_right.grid(row=0, column=1, columnspan=1, sticky="e", padx=(ui.s(12), 0), pady=0)
+        wrap = max(ui.s(160), (avail - ui.s(8)) if stacked else (avail - right_w - ui.s(24)))
+        set_wraplength(self.header_subtitle_label, wrap)
+        title_wrap = max(ui.s(140), wrap - ui.s(24))
+        set_wraplength(self.header_title_label, title_wrap)
+
+    def _reflow_toolbar(self):
+        if not self.winfo_exists():
+            return
+        ui = self.ui
+        avail = self.toolbar_frame.winfo_width()
+        if avail <= 0:
+            return
+        chips_w = self.chips_frame.winfo_reqwidth()
+        stacked = avail < (chips_w + ui.s(260))
+        if stacked != self._toolbar_stacked:
+            self._toolbar_stacked = stacked
+            if stacked:
+                self.search_box.grid(row=0, column=0, columnspan=2, sticky="ew")
+                self.chips_frame.grid(row=1, column=0, columnspan=2, sticky="w", padx=0, pady=(ui.s(8), 0))
+            else:
+                self.search_box.grid(row=0, column=0, columnspan=1, sticky="ew")
+                self.chips_frame.grid(row=0, column=1, columnspan=1, sticky="e", padx=(ui.s(10), 0), pady=0)
+
+    def _reflow_meta(self):
+        if not self.winfo_exists():
+            return
+        ui = self.ui
+        avail = self.meta_row.winfo_width()
+        if avail <= 0:
+            return
+        more_w = self.more_button.winfo_reqwidth() + ui.s(10) if self.more_button.winfo_ismapped() else 0
+        sync_w = self.sync_status_label.winfo_reqwidth() if self.sync_status.get() else 0
+        stacked = bool(sync_w) and avail < (sync_w + more_w + ui.s(280))
+        if stacked != self._meta_stacked:
+            self._meta_stacked = stacked
+            if stacked:
+                self.sync_status_label.grid(row=1, column=0, columnspan=3, sticky="w", padx=0, pady=(ui.s(4), 0))
+                self.sync_status_label.configure(anchor="w", justify="left")
+            else:
+                self.sync_status_label.grid(row=0, column=2, columnspan=1, sticky="e", padx=(ui.s(10), 0), pady=0)
+                self.sync_status_label.configure(anchor="e", justify="right")
+        status_wrap = max(ui.s(140), (avail - more_w - ui.s(8)) if stacked else (avail - more_w - sync_w - ui.s(24)))
+        set_wraplength(self.status_label, status_wrap)
+        sync_wrap = max(ui.s(140), avail - ui.s(8)) if stacked else 0
+        set_wraplength(self.sync_status_label, sync_wrap)
+
+    def _fit_tree_columns(self, force=False):
+        """Fit active Treeview columns proportionally to the visible width so none slip off-screen."""
+        if not self.winfo_exists():
+            return
+        avail = self.tree.winfo_width() - self.ui.s(4)
+        if avail <= self.ui.s(160):
+            return
+        key = (self.active_source, avail)
+        if not force and self._last_tree_fit == key:
+            return
+        self._last_tree_fit = key
+        ui = self.ui
+        if self.active_source == ALL_SOURCES:
+            specs = (
+                ("file", 0.39, ui.s(150)),
+                ("collection", 0.21, ui.s(105)),
+                ("source", 0.14, ui.s(86)),
+                ("size", 0.11, ui.s(74)),
+                ("access", 0.15, ui.s(92)),
+            )
+        else:
+            specs = (
+                ("file", 0.49, ui.s(160)),
+                ("collection", 0.24, ui.s(110)),
+                ("size", 0.12, ui.s(74)),
+                ("access", 0.15, ui.s(94)),
+            )
+        min_sum = sum(m for _, _, m in specs)
+        widths = {}
+        if avail <= min_sum:
+            scale = avail / max(1, min_sum)
+            for col, _, m in specs:
+                widths[col] = max(ui.s(48), int(m * scale))
+        else:
+            extra = avail - min_sum
+            used = 0
+            for idx, (col, weight, m) in enumerate(specs):
+                if idx == len(specs) - 1:
+                    w = max(m, avail - used)
+                else:
+                    w = m + int(extra * weight)
+                    used += w
+                widths[col] = w
+        for col, w in widths.items():
+            self.tree.column(col, width=w)
+
+    def _position_empty_state(self):
+        if not self._empty_visible or not self.winfo_exists():
+            return
+        ui = self.ui
+        card_w = self.table_card.winfo_width()
+        card_h = self.table_card.winfo_height()
+        if card_w <= 1 or card_h <= 1:
+            self.empty_frame.place(relx=0.5, rely=0.55, anchor="center")
+            return
+        wrap = max(ui.s(180), min(ui.s(460), card_w - ui.s(64)))
+        set_wraplength(self.empty_desc, wrap)
+        set_wraplength(self.empty_title, wrap)
+        heading_h = ui.s(36)
+        req_h = max(ui.s(80), self.empty_frame.winfo_reqheight())
+        avail_h = max(1, card_h - heading_h)
+        y = heading_h + max(ui.s(6), (avail_h - req_h) // 2)
+        self.empty_frame.place(relx=0.5, y=y, anchor="n")
 
     def _build_bottom_bar(self):
-        bottom = tk.Frame(self, bg=SURFACE, padx=20, pady=11)
+        ui = self.ui
+        bottom = tk.Frame(self, bg=SURFACE, padx=ui.s(20), pady=ui.s(10))
         bottom.pack(side="bottom", fill="x")
+        bottom.columnconfigure(0, weight=1)
+        bottom.columnconfigure(1, weight=0)
+        self.bottom_frame = bottom
 
         # Left side: transfer progress + status
         left = tk.Frame(bottom, bg=SURFACE)
-        left.pack(side="left", fill="x", expand=True, padx=(0, 16))
+        self.bottom_left = left
 
-        self.transfer_track = tk.Frame(left, bg=SURFACE2, height=4)
+        track_h = ui.s(4)
+        self.transfer_track = tk.Frame(left, bg=SURFACE2, height=track_h)
         self.transfer_track.pack_propagate(False)
-        self.transfer_fill = tk.Frame(self.transfer_track, bg=ACCENT, height=4)
+        self.transfer_fill = tk.Frame(self.transfer_track, bg=ACCENT, height=track_h)
         self._transfer_pulse_pos = 0.0
         self._transfer_pulse_job = None
         self.download_status_label = tk.Label(
             left, textvariable=self.download_status, bg=SURFACE, fg=MUTED,
-            font=(FONT_FAMILY, 9), anchor="w",
+            font=ui.font(9), anchor="w", justify="left", wraplength=ui.s(360),
         )
         self.download_status_label.pack(fill="x")
 
-        # Right side: action buttons
+        # Right side: action buttons (never pushed off-screen)
         right = tk.Frame(bottom, bg=SURFACE)
-        right.pack(side="right")
+        self.bottom_right = right
 
         self.downloads_button = ttk.Button(right, text="Downloads", command=self.show_downloads)
-        self.downloads_button.pack(side="left", padx=(0, 8))
+        self.downloads_button.pack(side="left", padx=(0, ui.s(8)))
 
         self.open_source_button = ttk.Button(
             right, text="Open source page", command=self.open_source_page,
         )
-        self.open_source_button.pack(side="left", padx=(0, 8))
+        self.open_source_button.pack(side="left", padx=(0, ui.s(8)))
 
         self.download_button = ttk.Button(
             right, text="Queue download…", style="Primary.TButton", command=self.save,
         )
         self.download_button.pack(side="left")
+
+        left.grid(row=0, column=0, sticky="ew", padx=(0, ui.s(16)))
+        right.grid(row=0, column=1, sticky="e")
+        bottom.bind("<Configure>", lambda _: self._reflow_bottom())
+
+    def _reflow_bottom(self):
+        if not self.winfo_exists():
+            return
+        ui = self.ui
+        avail = self.bottom_frame.winfo_width() - 2 * ui.s(20)
+        if avail <= 0:
+            return
+        right_w = self.bottom_right.winfo_reqwidth()
+        stacked = avail < (right_w + ui.s(200))
+        if stacked != self._bottom_stacked:
+            self._bottom_stacked = stacked
+            if stacked:
+                self.bottom_left.grid(row=0, column=0, columnspan=2, sticky="ew", padx=0, pady=(0, ui.s(8)))
+                self.bottom_right.grid(row=1, column=0, columnspan=2, sticky="e")
+            else:
+                self.bottom_left.grid(row=0, column=0, columnspan=1, sticky="ew", padx=(0, ui.s(16)), pady=0)
+                self.bottom_right.grid(row=0, column=1, columnspan=1, sticky="e")
+        wrap = max(ui.s(140), (avail - ui.s(8)) if stacked else (avail - right_w - ui.s(24)))
+        set_wraplength(self.download_status_label, wrap)
 
     def _bind_shortcuts(self):
         self.bind("<Control-f>", lambda _: self._focus_search())
@@ -2921,6 +3334,7 @@ class App(tk.Tk):
         self.catalog_btn.configure(text=f"Catalog details · {gaps} gap{'s' if gaps != 1 else ''}" if gaps else "Catalog details…")
 
     def rebuild_category_sidebar(self, reset_scroll=False):
+        ui = self.ui
         top = self.cat_canvas.yview()[0]
         for widget in self.cat_list.winfo_children():
             widget.destroy()
@@ -2941,9 +3355,9 @@ class App(tk.Tk):
             self.cat_list, all_label,
             command=lambda: self.select_category(ALL_CATEGORIES),
             count_text=format_count(total_count) if total_count else "",
-            accent_color=all_accent, compact=True,
+            accent_color=all_accent, compact=True, ui=ui,
         )
-        all_nav.pack(fill="x", pady=(0, 4))
+        all_nav.pack(fill="x", pady=(0, ui.s(4)))
         self.category_nav_items[ALL_CATEGORIES] = all_nav
 
         if provider is None:
@@ -2952,10 +3366,10 @@ class App(tk.Tk):
                 labels = self._source_categories(src.id)
                 if not labels:
                     continue
-                grp = tk.Frame(self.cat_list, bg=SIDEBAR_BG, padx=14, pady=4)
-                grp.pack(fill="x", pady=(6, 1))
-                tk.Label(grp, text="●", bg=SIDEBAR_BG, fg=src.accent, font=(FONT_FAMILY, 7)).pack(side="left", padx=(0, 5))
-                tk.Label(grp, text=src.name.upper(), bg=SIDEBAR_BG, fg=SUBTLE, font=(FONT_FAMILY, 7, "bold")).pack(side="left")
+                grp = tk.Frame(self.cat_list, bg=SIDEBAR_BG, padx=ui.s(14), pady=ui.s(4))
+                grp.pack(fill="x", pady=(ui.s(6), ui.s(1)))
+                tk.Label(grp, text="●", bg=SIDEBAR_BG, fg=src.accent, font=ui.font(7)).pack(side="left", padx=(0, ui.s(5)))
+                tk.Label(grp, text=src.name.upper(), bg=SIDEBAR_BG, fg=SUBTLE, font=ui.font(7, "bold")).pack(side="left")
                 for label in labels:
                     self._add_category_nav_item(label, src)
         else:
@@ -2964,8 +3378,8 @@ class App(tk.Tk):
                 tk.Label(
                     self.cat_list,
                     text=f"No {provider.name} categories\nindexed yet.",
-                    bg=SIDEBAR_BG, fg=SUBTLE, font=(FONT_FAMILY, 9),
-                    justify="left", padx=16, pady=8,
+                    bg=SIDEBAR_BG, fg=SUBTLE, font=ui.font(9),
+                    justify="left", padx=ui.s(16), pady=ui.s(8),
                 ).pack(anchor="w")
             for label in labels:
                 self._add_category_nav_item(label, provider)
@@ -2981,7 +3395,7 @@ class App(tk.Tk):
             self.cat_list, display,
             command=lambda lbl=label: self.select_category(lbl),
             count_text=format_count(count) if count else "0",
-            accent_color=provider.accent, compact=True, warning=has_error,
+            accent_color=provider.accent, compact=True, warning=has_error, ui=self.ui,
         )
         nav.pack(fill="x")
         self.category_nav_items[label] = nav
@@ -3017,17 +3431,19 @@ class App(tk.Tk):
         self.rebuild_index()
 
     def _update_table_columns(self):
+        ui = self.ui
         if self.active_source == ALL_SOURCES:
             self.tree.configure(displaycolumns=("file", "collection", "source", "size", "access"))
-            self.tree.column("file", width=362)
-            self.tree.column("collection", width=195)
+            self.tree.column("file", width=ui.s(362))
+            self.tree.column("collection", width=ui.s(195))
         else:
             self.tree.configure(displaycolumns=("file", "collection", "size", "access"))
-            self.tree.column("file", width=462)
-            self.tree.column("collection", width=225)
+            self.tree.column("file", width=ui.s(462))
+            self.tree.column("collection", width=ui.s(225))
             if self.sort_column == "source":
                 self.sort_column, self.sort_reverse = "file", False
                 self.show_sort()
+        self._fit_tree_columns(force=True)
 
     def _update_contextual_header(self):
         provider = source_by_id(self.active_source)
@@ -3065,28 +3481,32 @@ class App(tk.Tk):
 
         if show_auth:
             self._update_account_status_text()
-            self.auth_frame.pack(side="left")
+            self.auth_frame.pack(side="right")
         else:
             self.auth_frame.pack_forget()
 
         if show_keys:
-            self.keys_frame.pack(side="left")
+            self.keys_frame.pack(side="right")
         else:
             self.keys_frame.pack_forget()
 
         if show_qbit:
-            self.qbit_frame.pack(side="left")
+            self.qbit_frame.pack(side="right")
         else:
             self.qbit_frame.pack_forget()
 
         # Hide "Downloadable only" filter on sources that don't have locked items
         if show_auth:
-            self.chip_available.pack(side="left")
+            if not self.chip_available.winfo_ismapped():
+                self.chip_available.pack(side="left", before=self.chip_unowned)
         else:
             self.chip_available.pack_forget()
             if self.filter_available_only:
                 self.filter_available_only = False
                 self.chip_available.configure(style="Subtle.TButton")
+
+        self.after_idle(self._reflow_header)
+        self.after_idle(self._reflow_toolbar)
 
     @staticmethod
     def _format_checked(iso_stamp):
@@ -3101,7 +3521,8 @@ class App(tk.Tk):
         has_text = bool(self.search.get())
         if has_text:
             self.search_placeholder.place_forget()
-            self.clear_search_btn.pack(side="right")
+            if not self.clear_search_btn.winfo_ismapped():
+                self.clear_search_btn.pack(side="right", before=self.entry_stack)
         else:
             self.search_placeholder.place(x=0, rely=0.5, anchor="w")
             self.clear_search_btn.pack_forget()
@@ -3469,17 +3890,20 @@ class App(tk.Tk):
         caption = f"{count:,} match{'es' if count != 1 else ''} · {self.coverage}"
         if count > self.limit:
             caption += f" · showing {self.limit:,}"
-            self.more_button.pack(side="left", padx=(10, 0))
+            self.more_button.grid(row=0, column=1, sticky="w", padx=(self.ui.s(10), 0))
         else:
-            self.more_button.pack_forget()
+            self.more_button.grid_remove()
         self.status.set(caption)
+        self.after_idle(self._reflow_meta)
         self._update_empty_state(count, bool(terms or self.filter_available_only or self.filter_hide_owned))
         self.enable_download()
 
     def _update_empty_state(self, match_count, has_filters):
         if match_count > 0:
+            self._empty_visible = False
             self.empty_frame.place_forget()
             return
+        self._empty_visible = True
         self.empty_action.pack_forget()
         provider = source_by_id(self.active_source)
         scope = provider.name if provider else "catalog"
@@ -3513,7 +3937,7 @@ class App(tk.Tk):
             )
             self.empty_action.pack()
 
-        self.empty_frame.place(relx=0.5, rely=0.52, anchor="center")
+        self._position_empty_state()
 
     # -- Row Selection & Context Menu ---------------------------------------
 
@@ -3724,6 +4148,7 @@ class App(tk.Tk):
             state="normal" if ready else "disabled",
             text=f"Queue {ready} downloads…" if ready > 1 else "Queue download…",
         )
+        self.after_idle(self._reflow_bottom)
 
     def save(self):
         roms = [rom for rom in self.selected_all() if self.downloadable(rom)]
@@ -3988,32 +4413,32 @@ class App(tk.Tk):
         if self.catalog_window is not None and self.catalog_window.winfo_exists():
             self.catalog_window.lift()
             return
+        ui = self.ui
         window = self.catalog_window = tk.Toplevel(self)
         window.configure(background=BG)
         window.title("Catalog details")
-        window.minsize(640, 380)
-        center_over(window, self, 820, 500)
-        apply_dark_titlebar(window, BG)
+        _, _, ww, wh = get_monitor_work_area(self)
+        window.minsize(min(ui.s(560), ww - ui.s(32)), min(ui.s(340), wh - ui.s(48)))
 
-        header = tk.Frame(window, bg=SURFACE, padx=20, pady=14)
+        header = tk.Frame(window, bg=SURFACE, padx=ui.s(20), pady=ui.s(14))
         header.pack(fill="x")
-        tk.Label(header, text="Catalog details", bg=SURFACE, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(anchor="w")
+        tk.Label(header, text="Catalog details", bg=SURFACE, fg=TEXT, font=ui.font(13, "bold")).pack(anchor="w")
         tk.Label(
             header,
             text="Index health and refresh timestamps grouped by source.",
-            bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9),
-        ).pack(anchor="w", pady=(2, 0))
+            bg=SURFACE, fg=MUTED, font=ui.font(9),
+        ).pack(anchor="w", pady=(ui.s(2), 0))
         tk.Frame(window, height=1, bg=BORDER).pack(fill="x")
 
-        body = tk.Frame(window, bg=BG, padx=16, pady=14)
+        body = tk.Frame(window, bg=BG, padx=ui.s(16), pady=ui.s(14))
         body.pack(fill="both", expand=True)
 
         card = tk.Frame(body, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
         card.pack(fill="both", expand=True)
 
         details = tk.Text(
-            card, wrap="word", padx=18, pady=14, relief="flat", bd=0,
-            background=SURFACE, foreground=TEXT, font=(FONT_FAMILY, 10),
+            card, wrap="word", padx=ui.s(18), pady=ui.s(14), relief="flat", bd=0,
+            background=SURFACE, foreground=TEXT, font=ui.font(10),
             selectbackground=ACCENT, selectforeground="#FFFFFF",
         )
         scroll = ttk.Scrollbar(card, orient="vertical", command=details.yview)
@@ -4021,11 +4446,11 @@ class App(tk.Tk):
         scroll.pack(side="right", fill="y")
         details.pack(side="left", fill="both", expand=True)
 
-        details.tag_configure("source_title", font=(FONT_FAMILY, 11, "bold"), spacing1=8, spacing3=4)
-        details.tag_configure("cat_name", font=(FONT_FAMILY, 10, "bold"), foreground=TEXT)
-        details.tag_configure("meta", font=(FONT_FAMILY, 9), foreground=MUTED)
-        details.tag_configure("error", font=(FONT_FAMILY, 9), foreground=DANGER)
-        details.tag_configure("note", font=(FONT_FAMILY, 9), foreground=WARNING)
+        details.tag_configure("source_title", font=ui.font(11, "bold"), spacing1=ui.s(8), spacing3=ui.s(4))
+        details.tag_configure("cat_name", font=ui.font(10, "bold"), foreground=TEXT)
+        details.tag_configure("meta", font=ui.font(9), foreground=MUTED)
+        details.tag_configure("error", font=ui.font(9), foreground=DANGER)
+        details.tag_configure("note", font=ui.font(9), foreground=WARNING)
 
         if not self.catalog:
             details.insert("end", "No categories have been checked yet.", "meta")
@@ -4033,7 +4458,10 @@ class App(tk.Tk):
             for provider in SOURCES:
                 labels = self._source_categories(provider.id)
                 tag = f"src_{provider.id}"
-                details.tag_configure(tag, font=(FONT_FAMILY, 11, "bold"), foreground=provider.accent, spacing1=10, spacing3=4)
+                details.tag_configure(
+                    tag, font=ui.font(11, "bold"), foreground=provider.accent,
+                    spacing1=ui.s(10), spacing3=ui.s(4),
+                )
                 total = self._source_item_count(provider.id)
                 details.insert("end", f"●  {provider.name}  ", tag)
                 details.insert("end", f"({len(labels)} categories · {total:,} indexed titles)\n", "meta")
@@ -4060,6 +4488,8 @@ class App(tk.Tk):
                         details.insert("end", "      Search continues to include available cached listings.\n", "note")
                 details.insert("end", "\n")
         details.configure(state="disabled")
+        center_over(window, self, 820, 500)
+        apply_dark_titlebar(window, BG)
 
     # -- Download Queue & History Window ------------------------------------
 
@@ -4068,6 +4498,7 @@ class App(tk.Tk):
         self.downloads_button.configure(
             text=f"Downloads ({active_or_queued})" if active_or_queued else "Downloads",
         )
+        self.after_idle(self._reflow_bottom)
 
     def _stop_transfer_pulse(self):
         if self._transfer_pulse_job is not None:
@@ -4087,7 +4518,7 @@ class App(tk.Tk):
             self.transfer_track.pack_forget()
             return
         if not self.transfer_track.winfo_ismapped():
-            self.transfer_track.pack(fill="x", pady=(0, 5), before=self.download_status_label)
+            self.transfer_track.pack(fill="x", pady=(0, self.ui.s(5)), before=self.download_status_label)
         if indeterminate:
             if self._transfer_pulse_job is None:
                 self._transfer_pulse_pos = 0.0
@@ -4144,22 +4575,52 @@ class App(tk.Tk):
         if self.download_window is not None and self.download_window.winfo_exists():
             self.download_window.lift()
             return
+        ui = self.ui
         window = self.download_window = tk.Toplevel(self)
         window.title("Downloads")
-        window.minsize(580, 340)
         window.configure(background=BG)
-        center_over(window, self, 820, 440)
-        apply_dark_titlebar(window, BG)
+        _, _, ww, wh = get_monitor_work_area(self)
+        window.minsize(min(ui.s(540), ww - ui.s(32)), min(ui.s(320), wh - ui.s(48)))
 
-        header = tk.Frame(window, bg=SURFACE, padx=20, pady=14)
+        header = tk.Frame(window, bg=SURFACE, padx=ui.s(20), pady=ui.s(14))
         header.pack(fill="x")
-        tk.Label(header, text="Downloads", bg=SURFACE, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(anchor="w")
+        tk.Label(header, text="Downloads", bg=SURFACE, fg=TEXT, font=ui.font(13, "bold")).pack(anchor="w")
         self.download_summary = tk.StringVar()
-        tk.Label(header, textvariable=self.download_summary, bg=SURFACE, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(2, 0))
+        tk.Label(header, textvariable=self.download_summary, bg=SURFACE, fg=MUTED, font=ui.font(9)).pack(anchor="w", pady=(ui.s(2), 0))
         tk.Frame(window, height=1, bg=BORDER).pack(fill="x")
 
-        frame = tk.Frame(window, bg=BG, padx=18, pady=14)
+        frame = tk.Frame(window, bg=BG, padx=ui.s(18), pady=ui.s(14))
         frame.pack(fill="both", expand=True)
+
+        # Pack bottom controls and detail card BEFORE expandable list so buttons are never clipped.
+        controls = tk.Frame(frame, bg=BG)
+        controls.pack(side="bottom", fill="x")
+        self.clear_done_button = ttk.Button(
+            controls, text="Clear finished", style="Subtle.TButton", command=self.clear_finished_jobs,
+        )
+        self.clear_done_button.pack(side="right")
+        self.cancel_button = ttk.Button(controls, text="Cancel selected", command=self.cancel_job)
+        self.cancel_button.pack(side="left")
+        self.retry_button = ttk.Button(controls, text="Retry selected", command=self.retry_job)
+        self.retry_button.pack(side="left", padx=ui.s(8))
+        self.open_folder_button = ttk.Button(controls, text="Open folder", command=self.open_job_folder)
+        self.open_folder_button.pack(side="left")
+
+        detail_card = tk.Frame(
+            frame, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER,
+            padx=ui.s(12), pady=ui.s(8),
+        )
+        detail_card.pack(side="bottom", fill="x", pady=(ui.s(10), ui.s(10)))
+        self.job_detail = tk.StringVar()
+        detail_label = tk.Label(
+            detail_card, textvariable=self.job_detail, bg=SURFACE, fg=MUTED,
+            font=ui.font(9), justify="left", anchor="w", wraplength=ui.s(720),
+        )
+        detail_label.pack(fill="x")
+        detail_card.bind(
+            "<Configure>",
+            lambda e: detail_label.configure(wraplength=max(ui.s(180), e.width - ui.s(28))),
+        )
 
         card = tk.Frame(frame, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
         card.pack(fill="both", expand=True)
@@ -4169,7 +4630,20 @@ class App(tk.Tk):
         )
         for column, label, width in (("file", "File or title", 440), ("status", "Status", 120), ("source", "Source", 140)):
             tree.heading(column, text=label, anchor="w")
-            tree.column(column, width=width, stretch=column == "file", anchor="w")
+            tree.column(column, width=ui.s(width), minwidth=ui.s(64), stretch=column == "file", anchor="w")
+
+        def fit_dl_cols(_event=None):
+            avail = tree.winfo_width() - ui.s(4)
+            if avail <= ui.s(160):
+                return
+            st_w = max(ui.s(90), min(ui.s(140), int(avail * 0.18)))
+            src_w = max(ui.s(100), min(ui.s(170), int(avail * 0.22)))
+            file_w = max(ui.s(120), avail - st_w - src_w)
+            tree.column("file", width=file_w)
+            tree.column("status", width=st_w)
+            tree.column("source", width=src_w)
+
+        tree.bind("<Configure>", fit_dl_cols)
         tree.tag_configure("even", background=SURFACE)
         tree.tag_configure("odd", background=SURFACE_ALT)
         tree.tag_configure("st_ok", foreground=SUCCESS)
@@ -4184,28 +4658,9 @@ class App(tk.Tk):
         tree.pack(fill="both", expand=True)
         tree.bind("<<TreeviewSelect>>", lambda _: self.update_download_details())
 
-        detail_card = tk.Frame(frame, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER, padx=12, pady=8)
-        detail_card.pack(fill="x", pady=(10, 10))
-        self.job_detail = tk.StringVar()
-        tk.Label(
-            detail_card, textvariable=self.job_detail, bg=SURFACE, fg=MUTED,
-            font=(FONT_FAMILY, 9), justify="left", anchor="w", wraplength=740,
-        ).pack(fill="x")
-
-        controls = tk.Frame(frame, bg=BG)
-        controls.pack(fill="x")
-        self.cancel_button = ttk.Button(controls, text="Cancel selected", command=self.cancel_job)
-        self.cancel_button.pack(side="left")
-        self.retry_button = ttk.Button(controls, text="Retry selected", command=self.retry_job)
-        self.retry_button.pack(side="left", padx=8)
-        self.open_folder_button = ttk.Button(controls, text="Open folder", command=self.open_job_folder)
-        self.open_folder_button.pack(side="left")
-        self.clear_done_button = ttk.Button(
-            controls, text="Clear finished", style="Subtle.TButton", command=self.clear_finished_jobs,
-        )
-        self.clear_done_button.pack(side="right")
-
         self.update_downloads(persist=False)
+        center_over(window, self, 820, 460)
+        apply_dark_titlebar(window, BG)
 
     def selected_job(self):
         selected = self.download_tree.selection()
